@@ -1,0 +1,176 @@
+/* The Compound panel and other people's carets. They follow Obsidian's own look and theme. */
+
+.compound-panel {
+	padding: var(--size-4-3) var(--size-4-3);
+	font-size: var(--font-ui-small);
+}
+.compound-panel-head {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--size-4-2);
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
+}
+.compound-panel-icon {
+	display: flex;
+	color: var(--text-muted);
+	padding-top: 1px;
+}
+.compound-panel-icon svg {
+	width: var(--icon-s);
+	height: var(--icon-s);
+}
+.compound-panel-when {
+	margin: var(--size-4-1) 0 0 calc(var(--icon-s) + var(--size-4-2));
+	color: var(--text-muted);
+}
+.compound-panel-retry {
+	margin-top: var(--size-4-3);
+}
+.compound-panel-section {
+	margin: var(--size-4-5) 0 var(--size-4-2);
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-semibold);
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+}
+.compound-panel-page,
+.compound-panel-notice {
+	padding: var(--size-4-2) 0;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+.compound-panel-name {
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
+}
+.compound-panel-detail,
+.compound-panel-empty {
+	color: var(--text-muted);
+}
+.compound-panel-empty {
+	margin-top: var(--size-4-5);
+}
+.compound-panel-text {
+	color: var(--text-normal);
+	line-height: var(--line-height-tight);
+}
+.compound-panel-buttons {
+	display: flex;
+	gap: var(--size-4-2);
+	margin-top: var(--size-4-2);
+}
+.compound-status {
+	color: var(--text-muted);
+}
+
+/* The count of questions on the side icon. */
+.compound-has-questions {
+	position: relative;
+}
+.compound-badge {
+	position: absolute;
+	top: 0;
+	right: 0;
+	min-width: 14px;
+	height: 14px;
+	padding: 0 3px;
+	border-radius: 7px;
+	background-color: var(--interactive-accent);
+	color: var(--text-on-accent);
+	font-size: 9px;
+	font-weight: var(--font-semibold);
+	line-height: 14px;
+	text-align: center;
+	pointer-events: none;
+}
+
+/* Carets. The colours are the design's avatar fills. */
+body {
+	--compound-person-1: #f1d6c4;
+	--compound-person-2: #d3e3cf;
+	--compound-person-3: #d7dbf1;
+	--compound-person-4: #efe0b4;
+	--compound-person-ink: #29251f;
+}
+body.theme-dark {
+	--compound-person-1: #5b3a2b;
+	--compound-person-2: #30463a;
+	--compound-person-3: #383e60;
+	--compound-person-4: #544727;
+	--compound-person-ink: #f1ece4;
+}
+.compound-caret {
+	position: relative;
+	display: inline-block;
+	width: 0;
+	height: 1.2em;
+	margin: 0 -1px;
+	border-left: 2px solid var(--compound-person-ink);
+	vertical-align: text-bottom;
+	pointer-events: none;
+}
+.compound-caret-name {
+	position: absolute;
+	left: -2px;
+	bottom: 100%;
+	padding: 0 4px;
+	border-radius: var(--radius-s);
+	font: 500 11px/16px var(--font-interface);
+	white-space: nowrap;
+	color: var(--compound-person-ink);
+	opacity: 0;
+	transition: opacity 160ms ease-out;
+}
+.compound-caret.is-typing .compound-caret-name {
+	opacity: 1;
+	transition-duration: 120ms;
+}
+.compound-person-1 .compound-caret-name,
+.compound-selection.compound-person-1 {
+	background: var(--compound-person-1);
+}
+.compound-person-2 .compound-caret-name,
+.compound-selection.compound-person-2 {
+	background: var(--compound-person-2);
+}
+.compound-person-3 .compound-caret-name,
+.compound-selection.compound-person-3 {
+	background: var(--compound-person-3);
+}
+.compound-person-4 .compound-caret-name,
+.compound-selection.compound-person-4 {
+	background: var(--compound-person-4);
+}
+@media (prefers-reduced-motion: reduce) {
+	.compound-caret-name {
+		transition: none;
+	}
+}
+
+/* A form question's tag, such as {scale, id: k3x9}: kept for Compound, shown quietly. */
+.compound-form-tag {
+	color: var(--text-faint);
+	font-size: 0.7em;
+	font-weight: var(--font-normal);
+}
+
+/* The welcome screen on a phone. */
+.compound-welcome {
+	max-width: 34em;
+	margin: 0 auto;
+	padding: var(--size-4-8) var(--size-4-4);
+}
+.compound-welcome-title {
+	margin: 0 0 var(--size-4-3);
+}
+.compound-welcome-line {
+	margin: 0 0 var(--size-4-2);
+	color: var(--text-muted);
+}
+.compound-welcome-buttons {
+	display: flex;
+	flex-direction: column;
+	gap: var(--size-4-2);
+	margin-top: var(--size-4-5);
+}

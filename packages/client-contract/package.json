@@ -1,0 +1,12 @@
+{
+	"name": "@compound/client-contract",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./limits": "./src/limits.ts",
+		"./database": "./src/database.ts",
+		"./plugin": "./src/plugin.ts",
+		"./sign-in": "./src/sign-in.ts"
+	}
+}

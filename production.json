@@ -1,0 +1,9 @@
+{
+	"site": "https://compound.doubling.io",
+	"api": "https://compound.doubling.io",
+	"files": "https://us-central1-doubling-compound-prod.cloudfunctions.net/files",
+	"root": "",
+	"projectId": "doubling-compound-prod",
+	"apiKey": "AIzaSyDvnPV5dLxzubPE8pwq_S80gMsF8E97LaI",
+	"databaseURL": "https://doubling-compound-prod-default-rtdb.firebaseio.com"
+}

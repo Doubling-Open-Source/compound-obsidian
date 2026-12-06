@@ -1,0 +1,22 @@
+{
+	"name": "@compound/text",
+	"private": true,
+	"type": "module",
+	"exports": {
+		".": "./src/index.ts",
+		"./call-budget": "./src/call-budget.ts",
+		"./rows": "./src/rows.ts",
+		"./firebase": "./src/firebase-transport.ts",
+		"./small-edits": "./src/small-edits.ts",
+		"./safe-paths": "./src/safe-paths.ts",
+		"./disk-links": "./src/disk-links.ts",
+		"./waits": "./src/waits.ts",
+		"./form-tags": "./src/form-tags.ts"
+	},
+	"dependencies": {
+		"@compound/client-contract": "*",
+		"firebase": "13.2.0",
+		"lib0": "0.2.119",
+		"yjs": "13.6.33"
+	}
+}

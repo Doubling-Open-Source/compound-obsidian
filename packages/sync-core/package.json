@@ -1,0 +1,36 @@
+{
+	"name": "@compound/sync-core",
+	"private": true,
+	"type": "module",
+	"exports": {
+		"./answers": "./src/answers.ts",
+		"./bytes": "./src/bytes.ts",
+		"./cloud": "./src/cloud.ts",
+		"./config": "./src/config.ts",
+		"./disk": "./src/disk.ts",
+		"./engine": "./src/engine.ts",
+		"./hash": "./src/hash.ts",
+		"./layout": "./src/layout.ts",
+		"./lines": "./src/lines.ts",
+		"./listeners": "./src/listeners.ts",
+		"./losses": "./src/losses.ts",
+		"./memory-store": "./src/memory-store.ts",
+		"./progress": "./src/progress.ts",
+		"./push": "./src/push.ts",
+		"./store": "./src/store.ts",
+		"./live/bridge": "./src/live/bridge.ts",
+		"./live/held": "./src/live/held.ts",
+		"./live/in-process": "./src/live/in-process.ts",
+		"./live/link": "./src/live/link.ts",
+		"./live/open-page": "./src/live/open-page.ts",
+		"./live/sharing": "./src/live/sharing.ts"
+	},
+	"dependencies": {
+		"@codemirror/state": "6.7.6",
+		"@compound/client-contract": "*",
+		"@compound/text": "*",
+		"firebase": "13.2.0",
+		"lib0": "0.2.119",
+		"yjs": "13.6.33"
+	}
+}

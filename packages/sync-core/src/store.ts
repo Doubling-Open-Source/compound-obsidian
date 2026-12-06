@@ -1,0 +1,199 @@
+import { stopReasons, type Level, type StopReason } from '@compound/client-contract';
+
+export type NodeKind = 'teamspace' | 'private' | 'note' | 'file';
+export type NodeState = 'live' | 'gone';
+
+export interface NodeRow {
+	id: string;
+	workspace: string;
+	kind: NodeKind;
+	parent: string | null;
+	shared: number;
+	title: string;
+	level: Level;
+	version: number;
+	childrenVersion: number | null;
+	count: number;
+	folder: number;
+	fileGen: number | null;
+	fileSize: number | null;
+	fileType: string | null;
+	state: NodeState;
+	name: string | null;
+	suffix: number;
+	dirPath: string | null;
+	filePath: string | null;
+	cloudText: string | null;
+	cloudHash: string | null;
+	baseText: string | null;
+	diskHash: string | null;
+	links: string | null;
+	ino: number | null;
+	size: number | null;
+	mtimeMs: number | null;
+	dirIno: number | null;
+	stopped: number;
+}
+
+export interface WorkspaceRow {
+	id: string;
+	name: string;
+	slug: string;
+	role: string;
+	folder: string | null;
+	cursor: number | null;
+	walked: number;
+	privateId: string | null;
+	feedKey: string | null;
+	state: NodeState;
+}
+
+export interface NoticeRow {
+	id: number;
+	kind: string;
+	page: string | null;
+	parent: string | null;
+	name: string | null;
+	detail: string | null;
+	at: number;
+	open: number;
+	sent: number;
+	key: string | null;
+}
+
+export function stopDetail(reason: StopReason): string {
+	return JSON.stringify({ reason });
+}
+
+export function stopReasonOf(notice: NoticeRow): StopReason | null {
+	const { reason } = JSON.parse(notice.detail ?? '{}') as { reason?: unknown };
+	return stopReasons.find((known) => known === reason) ?? null;
+}
+
+export const nodeFields = [
+	'id',
+	'workspace',
+	'kind',
+	'parent',
+	'shared',
+	'title',
+	'level',
+	'version',
+	'childrenVersion',
+	'count',
+	'folder',
+	'fileGen',
+	'fileSize',
+	'fileType',
+	'state',
+	'name',
+	'suffix',
+	'dirPath',
+	'filePath',
+	'cloudText',
+	'cloudHash',
+	'baseText',
+	'diskHash',
+	'links',
+	'ino',
+	'size',
+	'mtimeMs',
+	'dirIno',
+	'stopped'
+] as const satisfies readonly (keyof NodeRow)[];
+
+export const FROM_BEFORE = 'fromBefore:';
+
+export const LEFT_BEHIND = 'leftBehind:';
+
+export const PUT_BACK = 'putBack:';
+
+export const LOST = 'lost:';
+
+export const LOST_WORKSPACE = 'lostWorkspace:';
+
+export const GOING = 'going:';
+
+export const GOING_WORKSPACE = 'goingWorkspace:';
+
+export const BRAKE = 'brake:';
+
+export const DELETE_SENT = 'deleteSent:';
+
+export const CAME_BACK = 'cameBack:';
+
+export const DELETING = 'deleting:';
+
+export const REMOVED = 'removed:';
+
+export const unsentKey = (pageId: string): string => `unsent:${pageId}`;
+
+export const UNSENT_IN_FILE = 'unsentInFile:';
+
+export const UNSENT_TEXT = 'unsentText:';
+
+export const ASK_KINDS = [
+	'use-mine',
+	'move-ask',
+	'delete-ask',
+	'add-local',
+	'stopped',
+	'changed-ask',
+	'same-note-ask'
+];
+
+export interface SyncStore {
+	close(): void;
+	inTransaction<T>(work: () => T): T;
+	get(key: string): string | null;
+	set(key: string, value: string | null): void;
+	entries(prefix: string): [string, string][];
+	keys(prefix: string): string[];
+	workspaces(): WorkspaceRow[];
+	workspace(id: string): WorkspaceRow | null;
+	putWorkspace(row: Partial<WorkspaceRow> & Pick<WorkspaceRow, 'id'>): void;
+	node(id: string): NodeRow | null;
+	nodes(workspace?: string): NodeRow[];
+	paths(): Pick<NodeRow, 'id' | 'kind' | 'filePath' | 'dirPath'>[];
+	children(parent: string): NodeRow[];
+	putNode(row: Partial<NodeRow> & Pick<NodeRow, 'id'>): NodeRow;
+	removeNode(id: string): void;
+	below(id: string): NodeRow[];
+	countNodes(state?: NodeState): number;
+	addNotice(notice: Omit<NoticeRow, 'id' | 'open' | 'sent'>): NoticeRow;
+	notice(id: number): NoticeRow | null;
+	asks(): number;
+	notices(open?: boolean): NoticeRow[];
+	unsentNotices(): NoticeRow[];
+	closeNotice(key: string): void;
+	markNotice(id: number, fields: { open?: number; sent?: number }): void;
+	keepLocal(path: string, reason: string, at: number): boolean;
+	localReason(path: string): string | null;
+	moveLocalUnder(from: string, to: string): void;
+	localWith(reason: string): string[];
+	forgetLocal(path: string): void;
+	localFiles(): { path: string; reason: string; at: number }[];
+	noteSave(page: string, at: number, size: number, hash: string, windowMs: number): void;
+	recentSaves(page: string, since: number): { at: number; size: number; hash: string }[];
+	noteFight(page: string, at: number, hash: string, windowMs: number): void;
+	recentFights(page: string, since: number): { at: number; hash: string }[];
+	noteOwnText(page: string, at: number, hash: string, windowMs: number): void;
+	ownTexts(page: string, since: number): Set<string>;
+	recordStart(at: number): number;
+	recordCleanStop(id: number): void;
+	forgetStarts(): void;
+	crashesSince(since: number, current: number): number;
+}
+
+export function budgetStorage(db: SyncStore) {
+	const prefix = 'budget:';
+	return {
+		getItem: (key: string) => db.get(prefix + key),
+		setItem: (key: string, value: string) => db.set(prefix + key, value),
+		removeItem: (key: string) => db.set(prefix + key, null),
+		key: (index: number) => db.keys(prefix)[index]?.slice(prefix.length) ?? null,
+		get length() {
+			return db.keys(prefix).length;
+		}
+	};
+}

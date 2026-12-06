@@ -1,0 +1,142 @@
+import { apiVersion, Platform, type App, type MobileAdapter, type Plugin } from 'obsidian';
+import { clientLimits, type PhoneKind } from '@compound/client-contract';
+import { Api, deviceBudget } from '@compound/sync-core/cloud';
+import type { SyncConfig } from '@compound/sync-core/config';
+import type { LinkOwner } from '../link.ts';
+import { PhoneLink } from './link.ts';
+import { PhoneApp, type PhoneData } from './phone-app.ts';
+import { requestFetch } from './request.ts';
+import { deviceWords } from './screens.ts';
+import { PhoneSettingTab } from './settings.ts';
+import { WELCOME_VIEW, WelcomeView } from './welcome.ts';
+
+/** Compound's server addresses, built into the plugin at build time. */
+declare const PHONE_CONFIG: Omit<SyncConfig, 'deviceName'> | undefined;
+declare const PHONE_MODE_FOR_TESTS: boolean | undefined;
+declare const PRODUCTION_PROJECT_FOR_TESTS: string | undefined;
+
+export function phoneConfig(): SyncConfig | null {
+	if (typeof PHONE_CONFIG === 'undefined') return null;
+	if (typeof PHONE_MODE_FOR_TESTS !== 'undefined' && PHONE_MODE_FOR_TESTS) {
+		if (typeof PRODUCTION_PROJECT_FOR_TESTS === 'undefined') return null;
+		if (PHONE_CONFIG.projectId === PRODUCTION_PROJECT_FOR_TESTS) return null;
+	}
+	return { ...PHONE_CONFIG, deviceName: deviceWords[phoneKind()] };
+}
+
+export function phoneKind(): PhoneKind {
+	if (Platform.isIosApp) return Platform.isTablet ? 'ipad' : 'iphone';
+	return 'android';
+}
+
+export interface PhoneHost extends LinkOwner {
+	app: App;
+	manifest: { id: string; version: string };
+	plugin: Plugin;
+	changed(): void;
+}
+
+export interface PhoneParts {
+	app: PhoneApp;
+	link: PhoneLink;
+	showWelcome(): Promise<void>;
+}
+
+export async function startPhone(host: PhoneHost, config: SyncConfig): Promise<PhoneParts> {
+	const { app, plugin } = host;
+	const files = app.vault.adapter as MobileAdapter;
+	const request = requestFetch(config);
+	let phone: PhoneApp | null = null;
+	const link = new PhoneLink(host, () => phone?.sync?.link ?? null, apiVersion);
+	const welcomeViews = () =>
+		app.workspace
+			.getLeavesOfType(WELCOME_VIEW)
+			.map((leaf) => leaf.view)
+			.filter((view): view is WelcomeView => view instanceof WelcomeView);
+	const closeWelcome = () => {
+		if (phone && !phone.needsWelcome()) app.workspace.detachLeavesOfType(WELCOME_VIEW);
+	};
+	const showWelcome = async () => {
+		closeWelcome();
+		if (!phone?.needsWelcome()) return;
+		const open = welcomeViews();
+		if (open.length) {
+			for (const view of open) view.render();
+			return;
+		}
+		await app.workspace.getLeaf(true).setViewState({ type: WELCOME_VIEW, active: true });
+	};
+	const signInApi = () =>
+		new Api(
+			config,
+			deviceBudget(null, Date.now, 'sign-in', clientLimits.documentsPerDay),
+			async () => null,
+			request
+		);
+	phone = new PhoneApp({
+		kind: phoneKind(),
+		version: host.manifest.version,
+		obsidian: apiVersion,
+		config,
+		files,
+		pluginDir: `${app.vault.configDir}/plugins/${host.manifest.id}`,
+		secretStore: app.secretStorage,
+		facts: () => {
+			// Obsidian Sync is on in every vault, but syncs only once it has a remote vault id.
+			const sync = (
+				app as unknown as {
+					internalPlugins?: { getEnabledPluginById?(id: string): { vaultId?: unknown } | null };
+				}
+			).internalPlugins?.getEnabledPluginById?.('sync');
+			return {
+				basePath: files.basePath ?? null,
+				configDir: app.vault.configDir,
+				obsidianSync: typeof sync?.vaultId === 'string' && sync.vaultId.length > 0
+			};
+		},
+		loadData: async () => (((await plugin.loadData()) ?? {}) as { phone?: PhoneData }).phone ?? {},
+		saveData: async (data) => {
+			const all = ((await plugin.loadData()) ?? {}) as Record<string, unknown>;
+			await plugin.saveData({ ...all, phone: data });
+		},
+		openUrl: (url) => window.open(url),
+		exchange: (input) => signInApi().call('exchangeDevice', input),
+		turnOff: (device) =>
+			signInApi().call('deviceSession', {
+				...device,
+				version: host.manifest.version,
+				signOut: true
+			}),
+		request,
+		fetch: request,
+		now: Date.now,
+		log: (event, fields) => console.debug(`compound: ${event}`, fields ?? ''),
+		changed: () => {
+			if (!link.ready) link.connect();
+			closeWelcome();
+			for (const view of welcomeViews()) view.render();
+			host.changed();
+		}
+	});
+	plugin.registerView(WELCOME_VIEW, (leaf) => new WelcomeView(leaf, phone));
+	plugin.addSettingTab(
+		new PhoneSettingTab(app, plugin, {
+			kind: phone.kind,
+			signedIn: () => phone.signedIn(),
+			account: () => phone.account(),
+			phoneState: () => phone.phoneState(),
+			lastSyncAt: () => phone.lastSyncAt(),
+			paused: () => phone.paused(),
+			setPaused: (paused) => phone.setPaused(paused),
+			syncNow: () => phone.syncNow(),
+			diagnostics: () => phone.diagnostics(),
+			unsent: () => phone.unsent(),
+			signIn: () => {
+				void phone.signIn().then(showWelcome);
+			},
+			signOut: () => phone.signOut()
+		})
+	);
+	await phone.start();
+	return { app: phone, link, showWelcome };
+}
