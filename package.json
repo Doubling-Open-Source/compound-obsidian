@@ -1,0 +1,44 @@
+{
+	"name": "compound-obsidian",
+	"version": "1.7.6",
+	"private": true,
+	"description": "The Compound plugin for Obsidian.",
+	"license": "GPL-3.0-only",
+	"type": "module",
+	"workspaces": [
+		"packages/*"
+	],
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"check": "tsc",
+		"lint": "eslint ."
+	},
+	"dependencies": {
+		"firebase": "13.2.0",
+		"lib0": "0.2.119",
+		"yjs": "13.6.33"
+	},
+	"devDependencies": {
+		"@codemirror/state": "6.7.6",
+		"@codemirror/view": "6.43.15",
+		"@types/node": "24.19.2",
+		"esbuild": "0.28.2",
+		"eslint": "10.14.0",
+		"eslint-plugin-obsidianmd": "0.6.0",
+		"typescript": "6.0.3",
+		"typescript-eslint": "8.72.1"
+	},
+	"overrides": {
+		"@firebase/app": "0.16.5",
+		"@firebase/auth": "1.13.9",
+		"@firebase/component": "0.7.5",
+		"@firebase/database": "1.1.5",
+		"@firebase/firestore": "4.19.1",
+		"@firebase/logger": "0.5.2",
+		"@firebase/util": "1.15.3",
+		"@firebase/webchannel-wrapper": "1.0.7",
+		"idb": "7.1.1",
+		"re2js": "2.9.1",
+		"tslib": "2.9.1"
+	}
+}
