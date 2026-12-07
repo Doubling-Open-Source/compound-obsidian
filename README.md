@@ -59,6 +59,7 @@ This repository holds the plugin's whole source. Each release's code is copied h
 - `production.json`: where a phone finds Compound. These are the website's public settings, the same ones it gives every browser, and nothing secret.
 - `versions.json`: the oldest Obsidian each version of the plugin works with.
 - `scripts/build.mjs`, `eslint.config.mjs`, `tsconfig.json`: the build, Obsidian's lint rules and the type check.
+- `scripts/without-script-loaders.mjs`: keeps out of `main.js` the two parts of Firebase that add a script element to a page, which the plugin never uses: its sign-in code comes from Firebase's build for browser extensions, and its live database comes without the fallback for when WebSockets fail. It is copied from Compound's main repository with each release, like `src/`.
 
 The bundled libraries are pinned to the versions Compound tested, in `package.json`'s `dependencies` and `overrides`.
 
