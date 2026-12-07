@@ -50,7 +50,11 @@ export type RefusedReason =
 	| 'too-large'
 	| 'storage-full'
 	| 'phone-not-allowed'
-	| 'no-room-in-order';
+	| 'no-room-in-order'
+	| 'not-let-in'
+	| 'captcha-failed'
+	| 'link-expired'
+	| 'waitlist-wait';
 
 export type NoAnswerReason =
 	| 'network'
@@ -97,6 +101,7 @@ export interface WorkspaceSummary {
 	slug: string;
 	name: string;
 	role: Role;
+	waitlist?: true;
 }
 
 export interface Me {
@@ -108,6 +113,7 @@ export interface Me {
 	notifications?: { comments: boolean; mentions: boolean; shares?: boolean };
 	joined?: string[];
 	claimed?: number;
+	waiting?: true;
 }
 
 export interface TreeNode {

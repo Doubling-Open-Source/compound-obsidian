@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { withoutScriptLoaders } from './without-script-loaders.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -20,6 +21,7 @@ await build({
 	// Obsidian loads plugins as CommonJS, so Node's modules on desktop load with require.
 	supported: { 'dynamic-import': false },
 	external: ['obsidian', 'electron', '@codemirror/*', '@lezer/*', 'crypto', 'fs', 'net', 'path', 'timers'],
+	plugins: [withoutScriptLoaders],
 	define: { PHONE_CONFIG: JSON.stringify(phone) },
 	logLevel: 'warning',
 	legalComments: 'eof',
