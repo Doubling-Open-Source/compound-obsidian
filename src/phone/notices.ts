@@ -2,13 +2,18 @@ import { stoppedBecause, type NoticeChoice, type PhoneKind } from '@compound/cli
 import type { AnswerWords } from '@compound/sync-core/answers';
 import {
 	deleteQuestion,
+	forms,
 	fromOf,
 	groupOf,
 	movedBackLine,
 	movedBackOf,
+	moveQuestion,
+	namedGroup,
+	pagesOf,
 	putBackLine,
 	removedLine,
 	waitingMoveLine,
+	whoChanges,
 	type FolderWords
 } from '@compound/sync-core/lines';
 import { stopReasonOf, type NoticeRow, type SyncStore } from '@compound/sync-core/store';
@@ -26,6 +31,77 @@ const phoneFolder: FolderWords = {
 	trash: "Obsidian's trash"
 };
 
+/** Where a move question's pages would go, by the title of the place. */
+function placeOf(store: SyncStore, notice: NoticeRow): string {
+	const detail = notice.detail ? (JSON.parse(notice.detail) as Record<string, unknown>) : {};
+	const to = typeof detail.to === 'string' ? detail.to.split('/').at(-2) : undefined;
+	return (notice.parent ? store.node(notice.parent)?.title : undefined) ?? to ?? '';
+}
+
+/** The title of the place above a page now, or null when it has none here. */
+function placeAbove(store: SyncStore, page: string | undefined): string | null {
+	const parent = page ? store.node(page)?.parent : null;
+	return parent ? (store.node(parent)?.title ?? null) : null;
+}
+
+/**
+ * A popup about a move made in Obsidian, laid out as the website's: either the question for a move
+ * that changes who can open a page, or why a move was put back.
+ */
+export type MovePopup =
+	| {
+			kind: 'ask';
+			id: number;
+			/** When it was asked. Asked again, it is a new popup. */
+			at: number;
+			title: string;
+			/** "it" or "them", for "Moving it to Private changes who can open it." */
+			it: string;
+			place: string;
+			lines: string[];
+	  }
+	| { kind: 'told'; id: number; at: number; title: string; text: string };
+
+const pagesWord = (count: number) =>
+	`${count.toLocaleString('en-US')} ${count === 1 ? 'page' : 'pages'}`;
+
+export function movePopup(store: SyncStore, notice: NoticeRow): MovePopup | null {
+	if (notice.kind !== 'move-ask' && notice.kind !== 'put-back') return null;
+	const group = groupOf(store, notice);
+	if (notice.kind === 'move-ask') {
+		const detail = notice.detail ? (JSON.parse(notice.detail) as Record<string, unknown>) : {};
+		const who = whoChanges(detail);
+		const lines = [
+			who ? `${who.charAt(0).toUpperCase()}${who.slice(1)}.` : 'Nobody gains or loses access.'
+		];
+		const pages = Number(detail.pages) || 0;
+		if (pages > 1) {
+			const titles = Array.isArray(detail.titles) ? (detail.titles as string[]) : [];
+			lines.push(
+				`This reaches ${pagesWord(pages)}${titles.length ? `, including ${titles.join(', ')}` : ''}.`
+			);
+		}
+		return {
+			kind: 'ask',
+			id: notice.id,
+			at: notice.at,
+			title: `Move ${namedGroup(group)}`,
+			it: forms(group).it,
+			place: placeOf(store, notice),
+			lines
+		};
+	}
+	const why = movedBackOf(notice);
+	if (why?.reason !== 'changes-access' && why?.reason !== 'needs-full') return null;
+	return {
+		kind: 'told',
+		id: notice.id,
+		at: notice.at,
+		title: `Couldn’t move ${namedGroup(group)}`,
+		text: movedBackLine(group, fromOf(notice), why)
+	};
+}
+
 function named(store: SyncStore, notice: NoticeRow): string {
 	const title = notice.name ?? (notice.page ? store.node(notice.page)?.title : null);
 	return title ? `“${title}”` : 'A page';
@@ -34,6 +110,7 @@ function named(store: SyncStore, notice: NoticeRow): string {
 export function phoneNoticeActions(notice: NoticeRow): NoticeChoice[] {
 	if (notice.kind === 'use-mine') return ['use-mine'];
 	if (
+		notice.kind === 'move-ask' ||
 		notice.kind === 'delete-ask' ||
 		notice.kind === 'add-local' ||
 		notice.kind === 'changed-ask' ||
@@ -47,6 +124,8 @@ export function phoneNoticeActions(notice: NoticeRow): NoticeChoice[] {
 
 export function phoneNoticeButtons(notice: NoticeRow): Partial<Record<NoticeChoice, string>> {
 	switch (notice.kind) {
+		case 'move-ask':
+			return { yes: 'Move', no: 'Don’t move' };
 		case 'delete-ask':
 			return { yes: 'Delete', no: 'Keep in Compound' };
 		case 'add-local':
@@ -68,7 +147,12 @@ export function phoneNoticeLine(store: SyncStore, notice: NoticeRow, kind: Phone
 		case 'use-mine':
 			return `${page} changed here and in Compound at once. Compound's text was kept, and yours is saved as a version.`;
 		case 'move-ask':
-			return `Moving ${page} there changes who can open it. Make this move on the Compound website.`;
+			return moveQuestion(
+				groupOf(store, notice),
+				placeOf(store, notice),
+				placeAbove(store, pagesOf(notice)[0]),
+				detail
+			);
 		case 'add-local': {
 			const count = Number(detail.count);
 			const one = count === 1;
@@ -130,7 +214,7 @@ export function phoneAnswerWords(kind: PhoneKind): AnswerWords {
 		leftAsItIs: 'Left as it is.',
 		couldNotReach: "Can't reach Compound right now. Try again in a moment.",
 		moveRefused: "Compound didn't accept the move.",
-		accessChanged: 'Who can open it changed since. Make this move on the Compound website.',
+		accessChanged: 'Who can open it changed since you were asked. Answer the new question.',
 		moved: 'Moved.',
 		adding: 'Adding them.',
 		deleted: 'Deleted.',

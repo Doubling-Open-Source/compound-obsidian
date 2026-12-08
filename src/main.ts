@@ -298,6 +298,7 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 						manifest: this.manifest,
 						plugin: this,
 						changed: () => this.#drawStatus(),
+						answer: (notice, choice, quiet) => this.answer(notice, choice, quiet),
 						onWelcome: (m) => this.onWelcome(m),
 						onMessage: (m) => this.onMessage(m),
 						onDown: () => this.onDown(),
@@ -456,6 +457,7 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 	}
 
 	override onunload(): void {
+		this.#phone?.popups.stop();
 		void this.#phone?.app.close();
 		for (const timer of this.#timers) timers.clearInterval(timer);
 		timers.clearTimeout(this.#syncTimer);
@@ -770,7 +772,10 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 			case 'status':
 				this.#status = m.status;
 				this.#drawStatus();
-				if (this.#newQuestions.arrived(m.status)) this.notice(QUESTION_NOTICE);
+				// On a phone a move question gets its own popup, so it needs no notice.
+				if (this.#newQuestions.arrived(m.status, this.#phone?.popups.check())) {
+					this.notice(QUESTION_NOTICE);
+				}
 				return;
 			case 'page':
 			case 'answered':
@@ -1050,7 +1055,7 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		}
 	}
 
-	async answer(notice: number, choice: NoticeChoice): Promise<void> {
+	async answer(notice: number, choice: NoticeChoice, quiet = false): Promise<string | null> {
 		const reqId = `${this.session}.${this.#nextId++}`;
 		const done = new Promise<unknown>((resolve) => {
 			this.#asks.set(reqId, resolve);
@@ -1061,8 +1066,12 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		});
 		this.link.send({ t: 'answer', reqId, notice, choice });
 		const m = (await done) as Extract<ClientMessage, { t: 'answered' }> | null;
-		if (m?.quiet) return;
-		this.notice(m?.text ?? "Compound didn't answer in time. Look at the panel again in a moment.");
+		if (!(m?.quiet || quiet)) {
+			this.notice(
+				m?.text ?? "Compound didn't answer in time. Look at the panel again in a moment."
+			);
+		}
+		return m?.text ?? null;
 	}
 
 	retry(): void {

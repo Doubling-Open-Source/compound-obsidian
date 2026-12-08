@@ -12,7 +12,7 @@ export const PANEL_VIEW = 'compound-panel';
 export interface PanelHost {
 	status(): PluginStatus | null;
 	problem(): string | null;
-	answer(notice: number, choice: NoticeChoice): Promise<void>;
+	answer(notice: number, choice: NoticeChoice): Promise<unknown>;
 	retry(): void;
 	stateWords?(state: PluginStatus['state']): string | null;
 	retryLabel?(): string | null;

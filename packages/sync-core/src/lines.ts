@@ -83,7 +83,7 @@ export function namedGroup(group: Group): string {
 	return groupNamed(group, `“${group.title ?? 'A page'}”`);
 }
 
-function forms(group: Group) {
+export function forms(group: Group) {
 	const one = group.items <= 1;
 	return {
 		it: one ? 'it' : 'them',
@@ -102,7 +102,7 @@ export interface FolderWords {
 	trash: string;
 }
 
-function whoChanges(ask: {
+export function whoChanges(ask: {
 	gains?: unknown;
 	loses?: unknown;
 	changes?: unknown;

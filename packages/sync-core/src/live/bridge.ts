@@ -194,6 +194,8 @@ export class Bridge implements LinkHandler {
 	readonly #jobs = new Set<Promise<void>>();
 	readonly sharing: SharingAnswers;
 	readonly #openPaths = new Map<Conn, Set<string>>();
+	/** Notes a plugin opened before they had a page here, by its binding's id, with each note's path. */
+	readonly #noPageYet = new Map<Conn, Map<number, string>>();
 
 	constructor(deps: BridgeDeps) {
 		const log = (event: string, fields?: Record<string, unknown>) => {
@@ -380,6 +382,7 @@ export class Bridge implements LinkHandler {
 
 	onClose(conn: Conn): void {
 		this.#openPaths.delete(conn);
+		this.#noPageYet.delete(conn);
 		this.deps.log('plugin_disconnected', { pid: conn.pid });
 		if (!conn.welcomed || this.#stopped) return;
 		this.#seen();
@@ -419,6 +422,7 @@ export class Bridge implements LinkHandler {
 				}
 				return;
 			case 'release':
+				this.#noPageYet.get(conn)?.delete(m.id);
 				this.#background('release', this.#release(conn, m));
 				return;
 			case 'version':
@@ -447,7 +451,12 @@ export class Bridge implements LinkHandler {
 				return;
 			case 'open':
 				if (Array.isArray(m.paths)) {
-					this.#openPaths.set(conn, new Set(m.paths.map((path) => nameKey(String(path)))));
+					const open = new Set(m.paths.map((path) => nameKey(String(path))));
+					this.#openPaths.set(conn, open);
+					const waiting = this.#noPageYet.get(conn);
+					for (const [id, path] of waiting ?? []) {
+						if (!open.has(nameKey(path))) waiting?.delete(id);
+					}
 				}
 				return;
 			default:
@@ -477,7 +486,25 @@ export class Bridge implements LinkHandler {
 	layoutChanged(): void {
 		this.#index = null;
 		this.#renames = [];
+		this.#bindAgain();
 		this.#linksFound();
+	}
+
+	/**
+	 * A note made in Obsidian is opened before the client makes its page, so its first bind finds no
+	 * page. Once the page is made, the plugin is asked to bind the note again. Every plugin answers a
+	 * lost lease by binding again, so older plugins do too.
+	 */
+	#bindAgain(): void {
+		for (const [conn, waiting] of this.#noPageYet) {
+			for (const [id, path] of waiting) {
+				const node = this.#nodeAt(path);
+				if (!node || (!node.filePath && !node.dirPath)) continue;
+				waiting.delete(id);
+				this.#send(conn, { t: 'lease-lost', id });
+			}
+			if (waiting.size === 0) this.#noPageYet.delete(conn);
+		}
 	}
 
 	#linksFound(): void {
@@ -538,9 +565,13 @@ export class Bridge implements LinkHandler {
 	async #bind(conn: Conn, m: Extract<PluginMessage, { t: 'bind' }>): Promise<void> {
 		const node = this.#nodeAt(m.path);
 		if (!node || (!node.filePath && !node.dirPath)) {
+			const waiting = this.#noPageYet.get(conn) ?? new Map<number, string>();
+			waiting.set(m.id, m.path);
+			this.#noPageYet.set(conn, waiting);
 			this.#send(conn, { t: 'bound', id: m.id, seq: m.seq, error: 'not-a-page' });
 			return;
 		}
+		this.#noPageYet.get(conn)?.delete(m.id);
 		if (node.stopped) {
 			this.#send(conn, { t: 'bound', id: m.id, seq: m.seq, error: 'stopped' });
 			return;
@@ -1779,6 +1810,12 @@ export class Bridge implements LinkHandler {
 		this.#hold.until = now + pluginLimits.renameHoldMs;
 		this.#renames.push({ from, to });
 		this.#index = null;
+		for (const waiting of this.#noPageYet.values()) {
+			for (const [id, path] of waiting) {
+				if (path === from || path.startsWith(`${from}/`))
+					waiting.set(id, to + path.slice(from.length));
+			}
+		}
 		for (const page of this.pages.values()) {
 			if (page.path === from || page.path.startsWith(`${from}/`)) {
 				page.path = to + page.path.slice(from.length);

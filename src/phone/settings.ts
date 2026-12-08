@@ -173,6 +173,12 @@ export class PhoneSettingTab extends PluginSettingTab {
 					)
 			},
 			{
+				name: settingsWords.anotherAccount,
+				desc: settingsWords.anotherAccountDetail,
+				shown: signedIn,
+				fill: () => undefined
+			},
+			{
 				name: settingsWords.signOutRow,
 				shown: signedIn,
 				fill: (setting) =>

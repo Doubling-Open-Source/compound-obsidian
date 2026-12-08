@@ -4,6 +4,8 @@ import { Api, deviceBudget } from '@compound/sync-core/cloud';
 import type { SyncConfig } from '@compound/sync-core/config';
 import type { LinkOwner } from '../link.ts';
 import { PhoneLink } from './link.ts';
+import { MovePopups } from './move-popup.ts';
+import { phoneAnswerWords } from './notices.ts';
 import { PhoneApp, type PhoneData } from './phone-app.ts';
 import { requestFetch } from './request.ts';
 import { deviceWords } from './screens.ts';
@@ -34,11 +36,17 @@ export interface PhoneHost extends LinkOwner {
 	manifest: { id: string; version: string };
 	plugin: Plugin;
 	changed(): void;
+	/**
+	 * Answers a question, saying the outcome unless `quiet`. Gives what was said, or null when
+	 * Compound's sync didn't answer in time.
+	 */
+	answer(notice: number, choice: 'yes' | 'no', quiet?: boolean): Promise<string | null>;
 }
 
 export interface PhoneParts {
 	app: PhoneApp;
 	link: PhoneLink;
+	popups: MovePopups;
 	showWelcome(): Promise<void>;
 }
 
@@ -137,6 +145,15 @@ export async function startPhone(host: PhoneHost, config: SyncConfig): Promise<P
 			signOut: () => phone.signOut()
 		})
 	);
+	const popups = new MovePopups(
+		app,
+		() => phone?.sync?.movePopups() ?? [],
+		// Cancel says nothing, as on the website. A Move that couldn't reach Compound is asked again.
+		async (id, yes) => {
+			const said = await host.answer(id, yes ? 'yes' : 'no', !yes);
+			return said === null || said === phoneAnswerWords(phoneKind()).couldNotReach;
+		}
+	);
 	await phone.start();
-	return { app: phone, link, showWelcome };
+	return { app: phone, link, popups, showWelcome };
 }

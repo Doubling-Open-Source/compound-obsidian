@@ -58,12 +58,13 @@ export function badgeText(count: number): string | null {
 export class NewQuestions {
 	readonly #seen = new Set<number>();
 
-	arrived(status: PluginStatus): boolean {
+	/** True when a question arrived that isn't in `shownElsewhere`, such as one with its own popup. */
+	arrived(status: PluginStatus, shownElsewhere: ReadonlySet<number> = new Set()): boolean {
 		let fresh = false;
 		for (const notice of status.asks) {
 			if (this.#seen.has(notice.id)) continue;
 			this.#seen.add(notice.id);
-			fresh = true;
+			if (!shownElsewhere.has(notice.id)) fresh = true;
 		}
 		return fresh;
 	}

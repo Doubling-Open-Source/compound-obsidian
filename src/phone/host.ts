@@ -33,9 +33,11 @@ import {
 	phoneAnswerWords,
 	phoneChangedAnswer,
 	phoneSameNoteAnswer,
+	movePopup,
 	phoneNoticeActions,
 	phoneNoticeButtons,
 	phoneNoticeLine,
+	type MovePopup,
 	phoneStoppedLine
 } from './notices.ts';
 import { recover } from './recover.ts';
@@ -168,6 +170,8 @@ export class PhoneSync {
 	#device: HeldDevice;
 	#signedInAt = 0;
 	#working: Promise<unknown> = Promise.resolve();
+	/** When this started, so only moves put back since then get a popup. */
+	readonly #startedAt: number;
 
 	private constructor(
 		deps: PhoneHostDeps,
@@ -179,6 +183,7 @@ export class PhoneSync {
 		this.signIn = signIn;
 		this.#device = device;
 		this.journal = journal;
+		this.#startedAt = deps.now();
 		const store = journal.store;
 		const files = checkedFiles(deps.files, () => this.#checkSignedIn());
 		this.#looked = new LookedFolder(files, store, (intent) => this.#keep(intent), {
@@ -835,6 +840,17 @@ export class PhoneSync {
 		} catch (error) {
 			deps.log('plugin_link_failed', { error: String(error) });
 		}
+	}
+
+	/** The open move questions, and the moves put back since this started, as popups. */
+	movePopups(): MovePopup[] {
+		const popups: MovePopup[] = [];
+		for (const notice of this.store.notices(true)) {
+			if (notice.kind === 'put-back' && notice.at < this.#startedAt) continue;
+			const popup = movePopup(this.store, notice);
+			if (popup) popups.push(popup);
+		}
+		return popups;
 	}
 
 	panelStatus(): Omit<PluginStatus, 'pages'> {

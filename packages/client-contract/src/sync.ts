@@ -108,6 +108,11 @@ export interface MoveAsk {
 	links?: number;
 	pages: number;
 	titles: string[];
+	/**
+	 * Stands for exactly who changes and how, so two questions with the same counts can still be told
+	 * apart. Older servers leave it out.
+	 */
+	plan?: string;
 }
 
 export type SyncMoved = { status: 'moved' } | { status: 'confirm'; ask: MoveAsk };

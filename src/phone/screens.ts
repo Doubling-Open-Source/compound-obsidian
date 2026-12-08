@@ -71,7 +71,7 @@ export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords
 			return {
 				title: `Connect this ${device}`,
 				lines: [
-					`In the browser, choose Connect this ${device} on the Compound page.`,
+					'In the browser, choose Connect on the Compound page.',
 					`Check that the page shows the code ${state.shortCode}.`,
 					...(state.problem === 'trouble' ? [trouble] : [])
 				],
@@ -237,7 +237,10 @@ export const settingsWords = {
 	signOutRow: 'Sign out of Compound',
 	signIn: 'Sign in to Compound',
 	signedIn: 'Signed in',
-	notSignedIn: 'Not signed in'
+	notSignedIn: 'Not signed in',
+	anotherAccount: 'Other Compound accounts',
+	anotherAccountDetail:
+		'Each vault uses one Compound account. To use another account as well, create a new, empty vault and turn on Compound there.'
 } as const;
 
 export function accountWords(

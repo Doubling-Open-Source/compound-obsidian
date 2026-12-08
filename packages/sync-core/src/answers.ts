@@ -1,3 +1,4 @@
+import type { MoveAsk } from '@compound/client-contract';
 import type { Api } from './cloud.ts';
 import { hashText, type SyncFolder } from './disk.ts';
 import type { Engine } from './engine.ts';
@@ -29,6 +30,15 @@ export interface AnswerWords {
 	textIn: string;
 }
 
+/**
+ * True when Compound asks again about exactly the move the person said yes to: the same people,
+ * changing in the same way, as when the yes ran out. A question from an older server can't be told
+ * apart, so it is asked again.
+ */
+function sameQuestion(asked: Record<string, unknown>, now: MoveAsk): boolean {
+	return typeof asked.plan === 'string' && asked.plan === now.plan;
+}
+
 export async function answerNotice(
 	client: AnswerParts,
 	id: number,
@@ -47,15 +57,19 @@ export async function answerNotice(
 	if (notice.kind === 'move-ask' && notice.page && notice.parent) {
 		await client.ensureSignedIn();
 		const pages = Array.isArray(detail.pageIds) ? (detail.pageIds as string[]) : [notice.page];
-		const token = String(detail.token);
-		const moved =
+		const send = (token: string) =>
 			pages.length > 1
-				? await client.api.call('syncMoves', { pageIds: pages, parentId: notice.parent, token })
-				: await client.api.call('syncMove', {
-						pageId: notice.page,
-						parentId: notice.parent,
-						token
-					});
+				? client.api.call('syncMoves', { pageIds: pages, parentId: notice.parent!, token })
+				: client.api.call('syncMove', { pageId: notice.page!, parentId: notice.parent!, token });
+		let moved = await send(String(detail.token));
+		// A yes is good for a while only. Asked about exactly the same move again, the yes still stands.
+		if (
+			moved.access === 'allowed' &&
+			moved.value.status === 'confirm' &&
+			sameQuestion(detail, moved.value.ask)
+		) {
+			moved = await send(moved.value.ask.token);
+		}
 		if (moved.access === 'refused') return words.moveRefused;
 		if (moved.access !== 'allowed') return words.couldNotReach;
 		if (moved.value.status === 'confirm') {

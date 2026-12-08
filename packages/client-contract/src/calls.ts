@@ -71,9 +71,12 @@ export interface DeviceCalls {
 		input: { pageId: string; seen: Record<string, string> };
 		output: Record<string, never>;
 	};
-	syncMove: { input: { pageId: string; parentId: string; token?: string }; output: SyncMoved };
+	syncMove: {
+		input: { pageId: string; parentId: string; token?: string; canAsk?: true };
+		output: SyncMoved;
+	};
 	syncMoves: {
-		input: { pageIds: string[]; parentId: string; token?: string };
+		input: { pageIds: string[]; parentId: string; token?: string; canAsk?: true };
 		output: SyncMoved;
 	};
 	syncNotice: { input: SyncNotice; output: Record<string, never> };

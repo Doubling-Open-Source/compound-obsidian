@@ -739,7 +739,8 @@ export class Pusher {
 		if (group.length > 1) {
 			const answer = await api.call('syncMoves', {
 				pageIds: group.map((item) => item.node.id),
-				parentId: parent
+				parentId: parent,
+				canAsk: true
 			});
 			if (answer.access === 'unavailable') throw new Trouble('syncMoves', answer.retryAfterMs);
 			if (answer.access === 'allowed') {
@@ -752,7 +753,11 @@ export class Pusher {
 			}
 		}
 		for (const item of group) {
-			const answer = await api.call('syncMove', { pageId: item.node.id, parentId: parent });
+			const answer = await api.call('syncMove', {
+				pageId: item.node.id,
+				parentId: parent,
+				canAsk: true
+			});
 			if (answer.access === 'unavailable') throw new Trouble('syncMove', answer.retryAfterMs);
 			if (answer.access === 'refused') {
 				await this.#putBackMove(
