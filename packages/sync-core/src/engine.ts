@@ -436,6 +436,9 @@ export class Engine {
 			if (state.access === 'unavailable') throw new Trouble('syncPages', state.retryAfterMs);
 			const held = db.node(state.id);
 			if (state.access === 'trash' || state.access === 'refused') {
+				// A teamspace or Private is never a page, so this lookup always says no to it. Whether it
+				// stays is for the list of teamspaces to say.
+				if (held?.kind === 'teamspace' || held?.kind === 'private') continue;
 				if (held?.state === 'live') this.lost(state.id, state.access);
 				continue;
 			}
@@ -624,11 +627,13 @@ export class Engine {
 			for (let at = 0; at < lookups.length; at += 100) {
 				await this.lookUp(workspace.id, lookups.slice(at, at + 100));
 			}
+			// Anything with pages below it that hasn't been listed yet, including a teamspace that has
+			// just appeared in the list of teamspaces: one joined, or restored after it was deleted.
 			for (const node of db.nodes(workspace.id)) {
+				const top = node.kind === 'teamspace' || node.kind === 'private';
 				if (
 					node.state === 'live' &&
-					node.kind === 'note' &&
-					(node.count > 0 || node.folder) &&
+					(top || (node.kind === 'note' && (node.count > 0 || node.folder))) &&
 					node.childrenVersion === null
 				) {
 					await this.#list(workspace.id, node.id);

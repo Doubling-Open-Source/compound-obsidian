@@ -869,6 +869,13 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 				run: (path: string) => this.copyLink(path)
 			},
 			{
+				id: 'copy-id',
+				name: 'Copy Compound page ID',
+				command: 'Copy page ID',
+				icon: 'hash',
+				run: (path: string) => this.copyId(path)
+			},
+			{
 				id: 'open-in-browser',
 				name: 'Open in browser',
 				command: 'Open in browser',
@@ -991,6 +998,13 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		if (!page) return;
 		await this.copy(page.link);
 		this.notice('Copied the Compound link');
+	}
+
+	async copyId(path: string): Promise<void> {
+		const page = await this.pageOf(path);
+		if (!page) return;
+		await this.copy(page.id);
+		this.notice('Copied the Compound page ID');
 	}
 
 	async openInBrowser(path: string): Promise<void> {
