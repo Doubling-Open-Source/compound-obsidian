@@ -41,6 +41,8 @@ export interface LiveDoc {
 	onRemoteText(listener: (text: RemoteText) => void): () => void;
 
 	restsUntil?(): number | null;
+	/** Heard when the text starts going through the server, and when it is back on the database. */
+	onThroughServer?(listener: (throughServer: boolean) => void): () => void;
 
 	noteInput(): void;
 

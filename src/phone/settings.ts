@@ -10,11 +10,16 @@ import {
 import type { PhoneKind } from '@compound/client-contract';
 import { ago } from '../panel.ts';
 import {
+	accountRow,
 	accountWords,
+	notStartedRow,
 	phoneStateWords,
 	settingsWords,
 	signOutWords,
-	type PhoneState
+	type PhoneState,
+	type SettingsRow,
+	type WelcomeAction,
+	type WelcomeState
 } from './screens.ts';
 
 export interface SettingsHost {
@@ -28,7 +33,8 @@ export interface SettingsHost {
 	syncNow(): void;
 	diagnostics(): string;
 	unsent(): number | null;
-	signIn(): void;
+	welcomeState(): WelcomeState;
+	act(action: WelcomeAction): Promise<void>;
 	signOut(): Promise<void>;
 }
 
@@ -73,6 +79,8 @@ interface Row {
 
 export class PhoneSettingTab extends PluginSettingTab {
 	readonly #host: SettingsHost;
+	/** The account row as last drawn, and what the page said then. */
+	#drawn: { row: HTMLElement; says: string } | null = null;
 
 	constructor(app: App, plugin: Plugin, host: SettingsHost) {
 		super(app, plugin);
@@ -100,6 +108,39 @@ export class PhoneSettingTab extends PluginSettingTab {
 		}
 	}
 
+	/**
+	 * Draws the page again when what it says has changed while it is on screen. Signing in ends in
+	 * the browser, so the person comes back to this page with nothing pressed on it.
+	 */
+	changed(): void {
+		if (this.#drawn?.row.isConnected && this.#drawn.says !== this.#says()) this.#redraw();
+	}
+
+	#says(): string {
+		const host = this.#host;
+		return JSON.stringify([
+			host.signedIn(),
+			host.account(),
+			host.welcomeState(),
+			host.phoneState(),
+			host.paused()
+		]);
+	}
+
+	#offer(setting: Setting, { desc, actions }: SettingsRow): void {
+		setting.setDesc(desc);
+		actions.forEach(({ action, label }, index) =>
+			setting.addButton((button) => {
+				button.setButtonText(label).onClick(() => {
+					button.setDisabled(true);
+					// The browser opens only if nothing is waited for before this.
+					void this.#host.act(action).finally(() => this.#redraw());
+				});
+				if (index === 0) button.setCta();
+			})
+		);
+	}
+
 	#redraw(): void {
 		if (requireApiVersion('1.13.0')) this.update();
 		else this.display();
@@ -114,20 +155,19 @@ export class PhoneSettingTab extends PluginSettingTab {
 				name: settingsWords.account,
 				shown: () => true,
 				fill: (setting) => {
-					setting.setDesc(accountWords(host.signedIn(), host.account()));
-					if (host.signedIn()) return;
-					setting.addButton((button) =>
-						button
-							.setButtonText(settingsWords.signIn)
-							.setCta()
-							.onClick(() => host.signIn())
-					);
+					this.#drawn = { row: setting.settingEl, says: this.#says() };
+					if (host.signedIn()) setting.setDesc(accountWords(true, host.account()));
+					else this.#offer(setting, accountRow(host.welcomeState(), host.kind));
 				}
 			},
 			{
 				name: settingsWords.status,
 				shown: signedIn,
 				fill: (setting) => {
+					if (!started()) {
+						this.#offer(setting, notStartedRow(host.welcomeState(), host.kind));
+						return;
+					}
 					const last = host.lastSyncAt();
 					const state = phoneStateWords(host.phoneState(), host.kind);
 					setting
@@ -137,15 +177,13 @@ export class PhoneSettingTab extends PluginSettingTab {
 								: state
 						)
 						.addButton((button) =>
-							started()
-								? button
-										.setButtonText(settingsWords.syncNow)
-										.setDisabled(host.paused())
-										.onClick(() => {
-											host.syncNow();
-											this.#redraw();
-										})
-								: button.setButtonText(settingsWords.open).onClick(() => host.signIn())
+							button
+								.setButtonText(settingsWords.syncNow)
+								.setDisabled(host.paused())
+								.onClick(() => {
+									host.syncNow();
+									this.#redraw();
+								})
 						);
 				}
 			},

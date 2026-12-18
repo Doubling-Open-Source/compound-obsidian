@@ -19,6 +19,8 @@ export interface NewAttempt {
 
 export interface PendingSignIn extends NewAttempt {
 	startedAt: number;
+	/** The page opens at Create account. */
+	create?: boolean;
 }
 
 export interface HeldDevice {
@@ -153,15 +155,22 @@ export class PhoneSignIn {
 		}
 	}
 
-	async start(): Promise<{ address: string; shortCode: string }> {
-		return this.begin(await newAttempt());
+	async start(create = false): Promise<{ address: string; shortCode: string }> {
+		return this.begin(await newAttempt(), create);
 	}
 
-	begin(attempt: NewAttempt): { address: string; shortCode: string } {
+	/** `create` opens the page at Create account, and the person comes back here the same way. */
+	begin(attempt: NewAttempt, create = false): { address: string; shortCode: string } {
 		if (begun.has(attempt)) throw new Error('This sign-in attempt was used already.');
 		begun.add(attempt);
 		const { verifier, state, challenge } = attempt;
-		const pending: PendingSignIn = { verifier, state, challenge, startedAt: this.#deps.now() };
+		const pending: PendingSignIn = {
+			verifier,
+			state,
+			challenge,
+			startedAt: this.#deps.now(),
+			...(create ? { create } : {})
+		};
 		this.#deps.secrets.set(this.#pendingName, JSON.stringify(pending));
 		return { address: this.#address(pending), shortCode: spacedCode(shortCodeOf(challenge)) };
 	}
@@ -173,18 +182,22 @@ export class PhoneSignIn {
 		address.searchParams.set('challenge', pending.challenge);
 		address.searchParams.set('state', pending.state);
 		address.searchParams.set('name', this.#deps.name);
-		return address.toString();
+		if (!pending.create) return address.toString();
+		const create = new URL('/sign-in', this.#deps.site);
+		create.searchParams.set('mode', 'create');
+		create.searchParams.set('next', `${address.pathname}${address.search}`);
+		return create.toString();
 	}
 
 	pendingAddress(): string | null {
 		const pending = this.#pending();
-		if (!pending || this.#deps.now() - pending.startedAt > sharedLimits.deviceCodeMs) return null;
+		if (!pending || this.#deps.now() - pending.startedAt > sharedLimits.deviceSignInMs) return null;
 		return this.#address(pending);
 	}
 
 	runsOutAt(): number | null {
 		const pending = this.#pending();
-		return pending ? pending.startedAt + sharedLimits.deviceCodeMs : null;
+		return pending ? pending.startedAt + sharedLimits.deviceSignInMs : null;
 	}
 
 	pendingCode(): string | null {
@@ -196,7 +209,12 @@ export class PhoneSignIn {
 		this.#deps.secrets.clear(this.#pendingName);
 	}
 
-	async link(params: Record<string, string | undefined>, onPhone: boolean): Promise<LinkOutcome> {
+	/** `swapping` is told once the link is this vault's own and its code is being swapped. */
+	async link(
+		params: Record<string, string | undefined>,
+		onPhone: boolean,
+		swapping?: () => void
+	): Promise<LinkOutcome> {
 		if (!onPhone || params.code === undefined) return { kind: 'ignored' };
 		if (this.device()) return { kind: 'ignored' };
 		const pending = this.#pending();
@@ -204,7 +222,7 @@ export class PhoneSignIn {
 		if (params.state !== pending.state || this.#swapping === pending.state) {
 			return { kind: 'ignored' };
 		}
-		if (this.#deps.now() - pending.startedAt > sharedLimits.deviceCodeMs) {
+		if (this.#deps.now() - pending.startedAt > sharedLimits.deviceSignInMs) {
 			this.#deps.secrets.clear(this.#pendingName);
 			return { kind: 'expired' };
 		}
@@ -213,6 +231,7 @@ export class PhoneSignIn {
 			return { kind: 'refused' };
 		}
 		this.#swapping = pending.state;
+		swapping?.();
 		const isCancelled = () => this.#pending()?.state !== pending.state;
 		try {
 			const answer = await this.#deps.exchange({

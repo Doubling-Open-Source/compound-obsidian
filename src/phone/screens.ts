@@ -1,4 +1,4 @@
-import type { PhoneKind } from '@compound/client-contract';
+import { sharedLimits, type PhoneKind } from '@compound/client-contract';
 
 export const deviceWords: Record<PhoneKind, string> = {
 	iphone: 'iPhone',
@@ -10,6 +10,7 @@ export type WelcomeState =
 	| { kind: 'start' }
 	| { kind: 'has-notes' | 'icloud' | 'obsidian-sync' | 'mac' }
 	| { kind: 'waiting'; shortCode: string; problem?: 'trouble' }
+	| { kind: 'signing-in' }
 	| { kind: 'expired' | 'refused' }
 	| { kind: 'account'; name: string; email: string }
 	| { kind: 'account-trouble' }
@@ -20,15 +21,21 @@ export type WelcomeState =
 	| { kind: 'again' };
 
 export type WelcomeAction =
-	'sign-in' | 'open-again' | 'cancel' | 'account' | 'start' | 'sign-out' | 'again';
+	'sign-in' | 'create' | 'open-again' | 'cancel' | 'account' | 'start' | 'sign-out' | 'again';
+
+export interface WelcomeButton {
+	action: WelcomeAction;
+	label: string;
+}
 
 export interface WelcomeWords {
 	title: string;
 	lines: string[];
-	actions: { action: WelcomeAction; label: string }[];
+	actions: WelcomeButton[];
 }
 
 const signIn = { action: 'sign-in', label: 'Sign in to Compound' } as const;
+const create = { action: 'create', label: 'Create account' } as const;
 const trouble = 'Can’t reach Compound right now. Try again in a moment.';
 
 export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords {
@@ -39,7 +46,7 @@ export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords
 			return {
 				title: 'Compound',
 				lines: ['Your Compound workspaces sync into this vault as folders and notes.'],
-				actions: [signIn]
+				actions: [signIn, create]
 			};
 		case 'has-notes':
 			return {
@@ -71,8 +78,8 @@ export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords
 			return {
 				title: `Connect this ${device}`,
 				lines: [
-					'In the browser, choose Connect on the Compound page.',
-					`Check that the page shows the code ${state.shortCode}.`,
+					'In the browser, sign in or create an account, then choose Connect.',
+					`The page shows the code ${state.shortCode}.`,
 					...(state.problem === 'trouble' ? [trouble] : [])
 				],
 				actions: [
@@ -80,11 +87,19 @@ export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords
 					{ action: 'cancel', label: 'Cancel' }
 				]
 			};
+		case 'signing-in':
+			return {
+				title: `Connect this ${device}`,
+				lines: ['Signing in to Compound.'],
+				actions: [{ action: 'cancel', label: 'Cancel' }]
+			};
 		case 'expired':
 			return {
 				title: 'Compound',
-				lines: ['The sign-in took too long. Start again.'],
-				actions: [signIn]
+				lines: [
+					`You didn’t finish signing in within ${sharedLimits.deviceSignInMs / 60_000} minutes. Start again.`
+				],
+				actions: [signIn, create]
 			};
 		case 'refused':
 			return {
@@ -125,7 +140,7 @@ export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords
 		case 'not-allowed':
 			return {
 				title: 'Compound',
-				lines: [`Your Compound account can’t sync on a ${device} yet.`],
+				lines: [`Your Compound account can’t sync on this ${device} yet.`],
 				actions: []
 			};
 		case 'again':
@@ -172,7 +187,7 @@ export function phoneStateWords(state: PhoneState, kind: PhoneKind): string {
 		case 'update':
 			return 'Update the Compound plugin to go on syncing.';
 		case 'not-allowed':
-			return `Your Compound account can’t sync on a ${deviceWords[kind]} yet.`;
+			return `Your Compound account can’t sync on this ${deviceWords[kind]} yet.`;
 	}
 }
 
@@ -198,8 +213,10 @@ export function phoneStateShort(state: PhoneState): string {
 }
 
 export function desktopWords(platform: 'mac' | 'windows' | 'linux'): string {
-	if (platform === 'mac') return 'On a Mac, use the Compound Mac app.';
-	return `Compound isn’t available on ${platform === 'windows' ? 'Windows' : 'Linux'} yet.`;
+	if (platform === 'mac') {
+		return 'This vault isn’t connected to the Compound Mac app. If you don’t have the Mac app yet, sign in or create an account at compound.doubling.io to download it.';
+	}
+	return `The Compound plugin doesn’t sync on ${platform === 'windows' ? 'Windows' : 'Linux'} yet. Use Compound in your browser at compound.doubling.io.`;
 }
 
 export function signOutWords(unsent: number | null): {
@@ -235,9 +252,9 @@ export const settingsWords = {
 	copied: 'Copied.',
 	signOut: 'Sign out',
 	signOutRow: 'Sign out of Compound',
-	signIn: 'Sign in to Compound',
 	signedIn: 'Signed in',
 	notSignedIn: 'Not signed in',
+	notSyncing: 'Not syncing yet.',
 	anotherAccount: 'Other Compound accounts',
 	anotherAccountDetail:
 		'Each vault uses one Compound account. To use another account as well, create a new, empty vault and turn on Compound there.'
@@ -249,4 +266,62 @@ export function accountWords(
 ): string {
 	if (!signedIn) return settingsWords.notSignedIn;
 	return account ? `${account.name} (${account.email})` : settingsWords.signedIn;
+}
+
+export interface SettingsRow {
+	desc: string;
+	actions: WelcomeButton[];
+}
+
+const inOneLine = ({ title, lines }: WelcomeWords): string =>
+	[...(title === 'Compound' ? [] : [/[.?]$/.test(title) ? title : `${title}.`]), ...lines].join(
+		' '
+	);
+
+/**
+ * The account row in Obsidian's settings while nobody is signed in. Settings cover the Compound tab
+ * on a phone, so the row says and offers what the tab does.
+ */
+export function accountRow(state: WelcomeState, kind: PhoneKind): SettingsRow {
+	const words = welcomeWords(state, kind);
+	switch (state.kind) {
+		case 'waiting':
+		case 'signing-in':
+		case 'expired':
+		case 'refused':
+		case 'signed-out':
+			return { desc: inOneLine(words), actions: words.actions };
+		case 'has-notes':
+		case 'icloud':
+		case 'obsidian-sync':
+		case 'mac':
+			// Signing in looks at the vault again, which may have been emptied since.
+			return { desc: inOneLine(words), actions: [signIn] };
+		default:
+			return {
+				desc: settingsWords.notSignedIn,
+				actions: welcomeWords({ kind: 'start' }, kind).actions
+			};
+	}
+}
+
+/** The status row between signing in and the first sync. Sign out has a row of its own. */
+export function notStartedRow(state: WelcomeState, kind: PhoneKind): SettingsRow {
+	const words = welcomeWords(state, kind);
+	const actions = words.actions.filter(({ action }) => action !== 'sign-out');
+	switch (state.kind) {
+		case 'account':
+			return { desc: settingsWords.notSyncing, actions };
+		case 'account-trouble':
+			return { desc: words.lines.join(' '), actions };
+		case 'again':
+			return { desc: inOneLine(words), actions };
+		case 'signing-in':
+			return { desc: words.lines.join(' '), actions: [] };
+		default:
+			return {
+				desc: settingsWords.notSyncing,
+				actions: [{ action: 'sign-in', label: settingsWords.open }]
+			};
+	}
 }

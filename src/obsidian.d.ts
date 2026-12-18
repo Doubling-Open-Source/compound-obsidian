@@ -329,6 +329,7 @@ declare module 'obsidian' {
 		addStatusBarItem(): HTMLElement;
 		addSettingTab(tab: PluginSettingTab): void;
 		saveData(data: unknown): Promise<void>;
+		onExternalSettingsChange?(): unknown;
 		registerView(type: string, viewCreator: (leaf: WorkspaceLeaf) => View): void;
 		registerEditorExtension(extension: Extension): void;
 		registerObsidianProtocolHandler(

@@ -58,6 +58,8 @@ interface Change {
 	facts?: FileFacts;
 }
 
+const isNotePath = (path: string) => splitExtension(baseName(path)).ext.toLowerCase() === '.md';
+
 const canEdit = (node: NodeRow) => node.level === 'edit' || node.level === 'full';
 
 interface Move {
@@ -91,6 +93,19 @@ interface PutBacks {
 }
 
 const INBOX_DONE = 'inboxDone:';
+/** A missing file or folder whose delete is to be sent, kept through a restart. */
+const DELETE_DUE = 'deleteDue:';
+
+/** A new note or folder goes up as a page; a new file, or a file's new copy, as a file. */
+type Sends = 'page' | 'file';
+
+export interface Pushed {
+	/** A file is held for a moment, so the folder is looked at again soon. */
+	waiting: boolean;
+	lookedMs: number;
+	/** How long until what Compound was too busy to take can be sent again, or null for nothing. */
+	againMs: number | null;
+}
 
 export class Pusher {
 	readonly #engine: Engine;
@@ -106,6 +121,8 @@ export class Pusher {
 	readonly #backs = new Map<string, PutBacks>();
 	#grouping = 0;
 	#newFolderAt = Number.NEGATIVE_INFINITY;
+	/** Until when new notes and folders, and new or changed files, wait because Compound is busy. */
+	readonly #busyUntil: Record<Sends, number> = { page: 0, file: 0 };
 
 	/** On phones, a missing file counts as deleted only if Obsidian reported it; others are put back. */
 	readonly #confirmsDelete: ((path: string) => boolean) | null;
@@ -125,8 +142,8 @@ export class Pusher {
 		this.#holdsMissing = hooks.holdsMissing ?? null;
 		this.#saveRecords = hooks.saveRecords ?? null;
 		const { db } = engine.deps;
-		for (const key of db.keys('deleteDue:')) {
-			const id = key.slice('deleteDue:'.length);
+		for (const key of db.keys(DELETE_DUE)) {
+			const id = key.slice(DELETE_DUE.length);
 			engine.holding.add(id);
 			for (const node of db.below(id)) engine.holding.add(node.id);
 		}
@@ -141,9 +158,7 @@ export class Pusher {
 		this.#missingSince.clear();
 	}
 
-	async push(
-		options: { skipBeingWritten?: boolean; clock?: () => number } = {}
-	): Promise<{ waiting: boolean; lookedMs: number }> {
+	async push(options: { skipBeingWritten?: boolean; clock?: () => number } = {}): Promise<Pushed> {
 		return this.grouped(() => this.#look(options));
 	}
 
@@ -157,10 +172,7 @@ export class Pusher {
 		}
 	}
 
-	async #look(options: {
-		skipBeingWritten?: boolean;
-		clock?: () => number;
-	}): Promise<{ waiting: boolean; lookedMs: number }> {
+	async #look(options: { skipBeingWritten?: boolean; clock?: () => number }): Promise<Pushed> {
 		const { db, disk, now } = this.#deps;
 		const clock = options.clock ?? (() => performance.now());
 		const lookFrom = clock();
@@ -208,6 +220,9 @@ export class Pusher {
 		const missing: { node: NodeRow; part: 'file' | 'dir'; path: string }[] = [];
 		const leased = this.#engine.leased;
 		const beingWritten = new Set<string>();
+		const held = new Set<Sends>();
+		/** Changed files whose new copy waits without being read. */
+		let copiesHeld = 0;
 		for (const node of nodes) {
 			if (node.diskHash !== REWRITE) this.#comingBack.delete(node.id);
 			if (node.filePath) {
@@ -221,6 +236,11 @@ export class Pusher {
 					found.entry.size !== node.size ||
 					found.entry.mtimeMs !== node.mtimeMs
 				) {
+					if (node.kind === 'file' && this.#isBusy('file')) {
+						held.add('file');
+						copiesHeld++;
+						continue;
+					}
 					const bytes = await disk.read(found.path);
 					const writing =
 						options.skipBeingWritten === true &&
@@ -390,6 +410,12 @@ export class Pusher {
 				db.set(key, null);
 			}
 		}
+		// One that came back before its delete was sent isn't deleted, and starts its wait again if it
+		// goes missing later.
+		const gone = new Set(stillMissing.map((item) => item.node.id));
+		for (const key of db.keys(DELETE_DUE)) {
+			if (!gone.has(key.slice(DELETE_DUE.length))) db.set(key, null);
+		}
 		for (const item of stillMissing) {
 			if (item.node.state !== 'live') continue;
 			const deleting = db.get(DELETING + item.node.id);
@@ -435,7 +461,7 @@ export class Pusher {
 			if (
 				this.#confirmsDelete &&
 				!this.#confirmsDelete(item.path) &&
-				!db.get(`deleteDue:${item.node.id}`)
+				!db.get(DELETE_DUE + item.node.id)
 			) {
 				if (item.part === 'file' && item.node.diskHash === REWRITE) continue;
 				if (!this.#engine.caughtUp || scan.truncated || this.#holdsMissing?.(item.path)) {
@@ -455,7 +481,7 @@ export class Pusher {
 			}
 			if (
 				!this.#seen.has(nameKey(item.path)) &&
-				!db.get(`deleteDue:${item.node.id}`) &&
+				!db.get(DELETE_DUE + item.node.id) &&
 				!this.#confirmsDelete?.(item.path)
 			) {
 				this.#missingSince.delete(item.path);
@@ -469,10 +495,10 @@ export class Pusher {
 				continue;
 			}
 			hold();
-			const due = db.get(`deleteDue:${item.node.id}`) !== null;
+			const due = db.get(DELETE_DUE + item.node.id) !== null;
 			if (!due && time - since < syncLimits.safeSaveHoldMs) waiting = true;
 			else {
-				db.set(`deleteDue:${item.node.id}`, String(time));
+				db.set(DELETE_DUE + item.node.id, String(time));
 				deletes.push({ ...item, since });
 			}
 		}
@@ -548,7 +574,11 @@ export class Pusher {
 		}
 		const progress = this.#engine.progress;
 		progress?.goingUp(
-			newPaths.filter(([, entry]) => !entry.dir).length + changed.length + changedFiles.length
+			newPaths.filter(([, entry]) => !entry.dir).length +
+				changed.length +
+				changedFiles.length +
+				copiesHeld,
+			copiesHeld
 		);
 		const ready: ReadyMove[] = [];
 		const finished = new Set<ReadyMove>();
@@ -559,9 +589,8 @@ export class Pusher {
 				const prepared = await this.#prepareMove(move, owners, coming);
 				if (prepared === 'later') {
 					later++;
-					waiting = true;
-					for (const held of [move.node, ...db.below(move.node.id)]) {
-						this.#engine.holding.add(held.id);
+					for (const node of [move.node, ...db.below(move.node.id)]) {
+						this.#engine.holding.add(node.id);
 					}
 				} else if (prepared) ready.push(prepared);
 			}
@@ -590,21 +619,63 @@ export class Pusher {
 				putBack: this.#putBacks - putBacks
 			});
 		}
-		const { taken, lookAgain } = await this.#create(newPaths, owners, scan);
+		const { taken, lookAgain, waits } = await this.#create(newPaths, owners, scan);
 		if (lookAgain) waiting = true;
+		// A move into a folder that waits to be made waits with it.
+		if (later > 0 && !waits.has('page')) waiting = true;
+		for (const sends of waits) held.add(sends);
 		progress?.sendingNow(changed.length);
 		await this.#saveAll(changed);
 		for (const file of changedFiles) {
 			progress?.sendingNow(1);
-			await this.#replace(file.node, file.path, file.bytes, file.facts);
+			if (
+				this.#isBusy('file') ||
+				!(await this.#replace(file.node, file.path, file.bytes, file.facts))
+			) {
+				held.add('file');
+				progress?.staysBack();
+			}
 		}
 		progress?.sendingNow(0);
-		await this.#delete(deletes.filter((item) => !taken.has(item.node.id)));
-		this.#askPutBack(unconfirmed.filter((item) => !taken.has(item.node.id)));
+		if (waits.size > 0) {
+			// What is missing may be what a new note or file here takes the place of, so nothing is
+			// deleted before the new ones are up.
+			for (const item of unconfirmed) {
+				this.#missingSince.set(item.path, 0);
+				for (const node of [item.node, ...db.below(item.node.id)]) {
+					this.#engine.holding.add(node.id);
+				}
+			}
+		} else {
+			await this.#delete(deletes.filter((item) => !taken.has(item.node.id)));
+			this.#askPutBack(unconfirmed.filter((item) => !taken.has(item.node.id)));
+		}
 		this.#tellPutBacks();
 		for (const workspace of db.workspaces()) await this.#engine.render(workspace.id);
 		await this.sendNotices();
-		return { waiting, lookedMs };
+		const ends = [...held].map((sends) => Math.max(0, this.#busyUntil[sends] - now()));
+		progress?.looked(ends.length > 0);
+		return { waiting, lookedMs, againMs: ends.length > 0 ? Math.min(...ends) : null };
+	}
+
+	#isBusy(sends: Sends): boolean {
+		return this.#deps.now() < this.#busyUntil[sends];
+	}
+
+	/**
+	 * Whether Compound answered that it is too busy for this kind of change, and for how long. The rest
+	 * of the pass goes on without them. Any other trouble ends the pass.
+	 */
+	#holdsBusy(
+		sends: Sends,
+		answer: { access: string; reason?: string; retryAfterMs?: number } | undefined
+	): boolean {
+		if (answer?.access !== 'unavailable' || answer.reason !== 'busy') return false;
+		if (answer.retryAfterMs === undefined) return false;
+		const { now, log } = this.#deps;
+		this.#busyUntil[sends] = now() + answer.retryAfterMs;
+		log('sync_new_waits', { sends, waitMs: answer.retryAfterMs });
+		return true;
 	}
 
 	#waitToReach(items: ReadyMove[]): void {
@@ -924,11 +995,12 @@ export class Pusher {
 		paths: [string, Entry][],
 		owners: Map<string, NodeRow>,
 		scan: Scan
-	): Promise<{ taken: Set<string>; lookAgain: boolean }> {
+	): Promise<{ taken: Set<string>; lookAgain: boolean; waits: Set<Sends> }> {
 		const { db, api, disk } = this.#deps;
 		const taken = new Set<string>();
+		const waits = new Set<Sends>();
 		let lookAgain = false;
-		if (paths.length === 0) return { taken, lookAgain };
+		if (paths.length === 0) return { taken, lookAgain, waits };
 		const sorted = [...paths].sort(([a], [b]) => a.split('/').length - b.split('/').length);
 		const waiting = waitingCreates(db);
 		const stoppedDirs = [
@@ -948,6 +1020,14 @@ export class Pusher {
 		const inStopped = (path: string) =>
 			stoppedDirs.some((dir) => nameKey(path).startsWith(`${dir}/`));
 		const moving: string[] = [];
+		const held: string[] = [];
+		const hold = (sends: Sends, path: string, entry: Entry) => {
+			waits.add(sends);
+			if (entry.dir) {
+				moving.push(path);
+				held.push(path);
+			} else this.#engine.progress?.staysBack();
+		};
 		const made: NodeRow[] = [];
 		const madeAt = (node: NodeRow, path: string, dir: boolean) => {
 			made.push(node);
@@ -957,7 +1037,12 @@ export class Pusher {
 		try {
 			for (const [path, entry] of sorted) {
 				if (!entry.dir) this.#engine.progress?.sendingNow(1);
-				if (moving.some((dir) => path.startsWith(`${dir}/`))) continue;
+				if (moving.some((dir) => path.startsWith(`${dir}/`))) {
+					if (!entry.dir && held.some((dir) => path.startsWith(`${dir}/`))) {
+						this.#engine.progress?.staysBack();
+					}
+					continue;
+				}
 				if (inStopped(path)) continue;
 				const parent = dirName(path);
 				const owner = owners.get(nameKey(parent));
@@ -969,12 +1054,21 @@ export class Pusher {
 					this.#keepLocal(path, 'not-uploaded');
 					continue;
 				}
+				const sends = entry.dir || isNotePath(path) ? 'page' : 'file';
 				const own = waiting.find((item) => item.ino === entry.ino && item.dir === entry.dir);
 				if (own) {
 					waiting.splice(waiting.indexOf(own), 1);
+					if (this.#isBusy(sends)) {
+						hold(sends, path, entry);
+						continue;
+					}
 					const node = await this.#sendAgain(own, path, entry, owner, owners, scan, (again) =>
 						madeAt(again, path, entry.dir)
 					);
+					if (node === 'waits') {
+						hold(sends, path, entry);
+						continue;
+					}
 					if (node) {
 						taken.add(node.id);
 						if (entry.dir && this.#engine.holding.has(node.id)) moving.push(path);
@@ -990,6 +1084,10 @@ export class Pusher {
 				}
 				const name = baseName(path);
 				if (entry.dir) {
+					if (this.#isBusy('page')) {
+						hold('page', path, entry);
+						continue;
+					}
 					const create = await this.#newCreate(path, entry, owner, name);
 					const created = await api.call('createPage', {
 						workspaceId: owner.workspace,
@@ -998,6 +1096,10 @@ export class Pusher {
 						folder: true,
 						createKey: create.key
 					});
+					if (this.#holdsBusy('page', created)) {
+						hold('page', path, entry);
+						continue;
+					}
 					if (created.access === 'unavailable')
 						throw new Trouble('createPage', created.retryAfterMs);
 					if (created.access === 'refused') {
@@ -1032,8 +1134,8 @@ export class Pusher {
 					this.#keepLocal(path, 'not-uploaded');
 					continue;
 				}
-				const { name: stem, ext } = splitExtension(name);
-				if (ext.toLowerCase() === '.md') {
+				const { name: stem } = splitExtension(name);
+				if (sends === 'page') {
 					const text = await disk.readText(path);
 					const pair = owners.get(nameKey(`${parent}/${stem}`));
 					if (pair && pair.kind === 'note' && !pair.filePath && pair.parent === owner.id) {
@@ -1048,6 +1150,10 @@ export class Pusher {
 						await this.#saveAll([{ node: db.node(pair.id)!, path, text, facts: facts(entry) }]);
 						continue;
 					}
+					if (this.#isBusy('page')) {
+						hold('page', path, entry);
+						continue;
+					}
 					const title = stem || 'Untitled';
 					const create = await this.#newCreate(path, entry, owner, title, text);
 					const created = await api.call('createPage', {
@@ -1056,6 +1162,10 @@ export class Pusher {
 						title,
 						createKey: create.key
 					});
+					if (this.#holdsBusy('page', created)) {
+						hold('page', path, entry);
+						continue;
+					}
 					if (created.access === 'unavailable')
 						throw new Trouble('createPage', created.retryAfterMs);
 					if (created.access === 'refused') {
@@ -1087,9 +1197,17 @@ export class Pusher {
 					await this.#holdIfMoved(node, path, entry);
 					continue;
 				}
+				if (this.#isBusy('file')) {
+					hold('file', path, entry);
+					continue;
+				}
 				const bytes = await disk.read(path);
 				const create = await this.#newCreate(path, entry, owner, name);
 				const sent = await this.#upload(create, owner.id, name, bytes);
+				if (sent === 'waits') {
+					hold('file', path, entry);
+					continue;
+				}
 				if (!sent) {
 					forgetCreate(db, create);
 					this.#keepLocal(path, 'not-uploaded');
@@ -1119,7 +1237,7 @@ export class Pusher {
 			this.#createPaths = null;
 			this.#keepNames(made);
 		}
-		return { taken, lookAgain };
+		return { taken, lookAgain, waits };
 	}
 
 	#keepNames(made: NodeRow[]): void {
@@ -1145,7 +1263,7 @@ export class Pusher {
 		parent: string,
 		name: string,
 		bytes: Uint8Array
-	): Promise<Uploaded | null> {
+	): Promise<Uploaded | 'waits' | null> {
 		const sent = await this.#deps.api.file(
 			'POST',
 			'/upload',
@@ -1153,6 +1271,7 @@ export class Pusher {
 			bytes
 		);
 		if (sent.answer?.access === 'allowed') return sent.answer.value as unknown as Uploaded;
+		if (this.#holdsBusy('file', sent.answer)) return 'waits';
 		if (sent.status === 0 || sent.answer?.access === 'unavailable') throw new Trouble('files');
 		return null;
 	}
@@ -1233,13 +1352,12 @@ export class Pusher {
 		owners: Map<string, NodeRow>,
 		scan: Scan,
 		made: (node: NodeRow) => void
-	): Promise<NodeRow | null> {
+	): Promise<NodeRow | 'waits' | null> {
 		const { db, api, disk } = this.#deps;
 		const name = baseName(path);
-		const { name: stem, ext } = splitExtension(name);
-		const isNote = !entry.dir && ext.toLowerCase() === '.md';
-		const wasNote =
-			!create.dir && splitExtension(baseName(create.path)).ext.toLowerCase() === '.md';
+		const { name: stem } = splitExtension(name);
+		const isNote = !entry.dir && isNotePath(path);
+		const wasNote = !create.dir && isNotePath(create.path);
 		if (create.workspace !== owner.workspace || isNote !== wasNote) return null;
 		if (!entry.dir && entry.size > sharedLimits.fileMaxBytes) return null;
 		const bytes = entry.dir ? null : await disk.read(path);
@@ -1262,13 +1380,16 @@ export class Pusher {
 				...(entry.dir ? { folder: true } : {}),
 				createKey: create.key
 			});
+			if (this.#holdsBusy('page', created)) return 'waits';
 			if (created.access === 'unavailable') throw new Trouble('createPage', created.retryAfterMs);
 			if (created.access === 'refused') return null;
 			const { node, parentId } = created.value;
 			page = { id: node.id, title: node.title, level: node.level, parent: parentId };
 		} else {
-			uploaded = await this.#upload(create, owner.id, own, bytes!);
-			if (!uploaded) return null;
+			const sent = await this.#upload(create, owner.id, own, bytes!);
+			if (sent === 'waits') return sent;
+			if (!sent) return null;
+			uploaded = sent;
 			const looked = await api.call('syncPages', { pageIds: [uploaded.pageId] });
 			if (looked.access === 'unavailable') throw new Trouble('syncPages', looked.retryAfterMs);
 			const state = looked.access === 'allowed' ? looked.value.pages[0] : undefined;
@@ -1351,7 +1472,7 @@ export class Pusher {
 		made(node);
 		forgetCreate(db, create);
 		this.#engine.holding.delete(node.id);
-		db.set(`deleteDue:${node.id}`, null);
+		db.set(DELETE_DUE + node.id, null);
 		this.#engine.report.created++;
 		if (!entry.dir && !uploaded) {
 			if (text !== '') await this.#saveAll([{ node, path, text, facts: facts(entry) }]);
@@ -1566,16 +1687,22 @@ export class Pusher {
 		});
 	}
 
-	async #replace(node: NodeRow, path: string, bytes: Uint8Array, seen: FileFacts): Promise<void> {
+	/** False when Compound is too busy to take the file, so it waits. */
+	async #replace(
+		node: NodeRow,
+		path: string,
+		bytes: Uint8Array,
+		seen: FileFacts
+	): Promise<boolean> {
 		const { db } = this.#deps;
-		if (node.state !== 'live') return;
+		if (node.state !== 'live') return true;
 		if (!canEdit(node)) {
 			this.#keepLocal(path, 'kept-on-mac', node.id);
-			return;
+			return true;
 		}
 		if (bytes.length > sharedLimits.fileMaxBytes) {
 			this.#keepLocal(path, 'not-uploaded', node.id);
-			return;
+			return true;
 		}
 		const sent = await this.#deps.api.file(
 			'PUT',
@@ -1583,6 +1710,7 @@ export class Pusher {
 			{ generation: String(copyHere(node)) },
 			bytes
 		);
+		if (this.#holdsBusy('file', sent.answer)) return false;
 		if (sent.status === 0 || sent.answer?.access === 'unavailable') throw new Trouble('files');
 		if (sent.answer?.access === 'allowed') {
 			const value = sent.answer.value as { generation: number; size: number; type: string };
@@ -1595,7 +1723,7 @@ export class Pusher {
 				diskHash: hashText(bytes),
 				...seen
 			});
-			return;
+			return true;
 		}
 		const aside = await this.#deps.disk.setAside(path, this.#deps.now());
 		db.putNode({ id: node.id, cloudHash: null, diskHash: null, filePath: null, ino: null });
@@ -1608,6 +1736,7 @@ export class Pusher {
 			at: this.#deps.now(),
 			key: `set-aside|${aside}`
 		});
+		return true;
 	}
 
 	#going(items: { node: NodeRow; part: 'file' | 'dir'; path: string }[]) {
@@ -1800,7 +1929,7 @@ export class Pusher {
 		for (const item of going) {
 			for (const node of [item.node, ...db.below(item.node.id)]) {
 				this.#engine.holding.delete(node.id);
-				db.set(`deleteDue:${node.id}`, null);
+				db.set(DELETE_DUE + node.id, null);
 			}
 			this.#comesBack(item.node);
 			this.#forgetDisk(item.node);
@@ -1830,7 +1959,7 @@ export class Pusher {
 			await this.deleteOne(item.node, item.file, item.dir);
 			for (const id of held) {
 				this.#engine.holding.delete(id);
-				db.set(`deleteDue:${id}`, null);
+				db.set(DELETE_DUE + id, null);
 			}
 		}
 	}

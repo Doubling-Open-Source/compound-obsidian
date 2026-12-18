@@ -24,17 +24,35 @@ export type RefusedReason =
 	| 'request-wait'
 	| 'no-private-space'
 	| 'default-teamspace'
+	| 'too-many-teamspaces'
+	| 'too-many-deleted-teamspaces'
 	| 'not-on-allowlist'
+	| 'name-reserved'
+	| 'invite-over'
+	| 'workspace-people-today'
+	| 'not-in-workspace'
+	| 'too-many-workspaces-today'
+	| 'too-many-workspaces'
 	| 'needs-manage'
 	| 'needs-owner'
 	| 'bad-input'
 	| 'in-trash'
 	| 'last-owner'
+	| 'joined-long-ago'
 	| 'needs-comment'
 	| 'needs-edit-above'
 	| 'changed-since'
 	| 'save-limit'
 	| 'email-limit'
+	| 'invites-today'
+	| 'workspace-invites-today'
+	| 'outside-shares-today'
+	| 'public-links-today'
+	| 'public-links-not-yet'
+	| 'public-link-removed'
+	| 'reports-today'
+	| 'requests-today'
+	| 'page-requests-today'
 	| 'wrong-name'
 	| 'already-answered'
 	| 'not-a-form'
@@ -49,6 +67,8 @@ export type RefusedReason =
 	| 'too-many-files'
 	| 'too-large'
 	| 'storage-full'
+	| 'uploads-today'
+	| 'own-uploads-today'
 	| 'phone-not-allowed'
 	| 'no-room-in-order'
 	| 'not-let-in'
@@ -111,7 +131,11 @@ export interface Me {
 	macDownloadUrl: string | null;
 	signalKey: string | null;
 	notifications?: { comments: boolean; mentions: boolean; shares?: boolean };
-	joined?: string[];
+	/** Which emails this Compound sends at all, whatever someone chose. An older server leaves it out. */
+	emails?: { comments: boolean; mentions: boolean; shares: boolean; invites: boolean };
+	/** The day the terms of service take effect, for someone who hasn't agreed to them yet. */
+	termsFrom?: string;
+	invites?: number;
 	claimed?: number;
 	waiting?: true;
 }

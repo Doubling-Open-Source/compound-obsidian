@@ -1,5 +1,6 @@
 export const sharedLimits = {
 	deviceCodeMs: 300_000,
+	deviceSignInMs: 1_800_000,
 
 	passExpiryMs: 600_000,
 	passReuseShare: 0.5,

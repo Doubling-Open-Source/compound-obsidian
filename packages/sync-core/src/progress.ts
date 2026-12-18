@@ -12,6 +12,10 @@ export class Progress {
 	#up = 0;
 	#sent = 0;
 	#sending = 0;
+	/** How many of the ones going up in this look stay back. */
+	#heldBack = 0;
+	/** How many still wait to go up after the last look. */
+	#waiting = 0;
 
 	constructor(now: () => number) {
 		this.#now = now;
@@ -41,16 +45,29 @@ export class Progress {
 		if (this.#workspace !== null) this.#lastPart = true;
 	}
 
-	goingUp(count: number): void {
+	/** `heldBack` of these wait from the start. */
+	goingUp(count: number, heldBack = 0): void {
 		this.#upFrom = this.#now();
 		this.#up = count;
 		this.#sent = 0;
 		this.#sending = 0;
+		this.#heldBack = heldBack;
 	}
 
 	sendingNow(count: number): void {
 		this.#sent += this.#sending;
 		this.#sending = count;
+	}
+
+	/** The one being sent waits instead, as Compound is too busy for it, so it still has to go up. */
+	staysBack(): void {
+		this.#sending = 0;
+		this.#heldBack++;
+	}
+
+	/** A look is over. What stayed back goes on showing, between looks too, until none does. */
+	looked(someWait: boolean): void {
+		this.#waiting = someWait ? Math.max(1, this.#heldBack) : 0;
 	}
 
 	end(): void {
@@ -71,6 +88,10 @@ export class Progress {
 		if (this.#upFrom !== null && left > 0 && now - this.#upFrom >= syncLimits.progressUpAfterMs) {
 			return { way: 'up', left };
 		}
+		return this.#comingDown(now) ?? (this.#waiting > 0 ? { way: 'up', left: this.#waiting } : null);
+	}
+
+	#comingDown(now: number): SyncProgress | null {
 		if (this.#workspace === null || now - this.#downFrom < syncLimits.progressDownAfterMs) {
 			return null;
 		}

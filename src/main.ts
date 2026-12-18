@@ -57,9 +57,14 @@ declare const PHONE_MODE_FOR_TESTS: boolean | undefined;
 const phoneMode = (): boolean =>
 	Platform.isMobileApp || (typeof PHONE_MODE_FOR_TESTS !== 'undefined' && PHONE_MODE_FOR_TESTS);
 
+/** Where someone on a Mac without the Compound Mac app signs in or creates an account to get it. */
+const macAppSite = 'https://compound.doubling.io';
+
 export interface PluginLink {
 	ready: boolean;
 	problem: string | null;
+	/** On a Mac, in a vault the Compound Mac app hasn't set up. */
+	noMacApp?: boolean;
 	connect(): void;
 	send(m: PluginMessage): void;
 	retry(): void;
@@ -229,6 +234,8 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 	readonly stats: Record<string, number> = {};
 	link: PluginLink = new NoLink(null);
 	#desktop: Desktop | null = null;
+	/** Set once Obsidian turns the plugin off, so nothing connects after. */
+	#unloaded = false;
 	#phone: PhoneParts | null = null;
 	#phoneOpen = new Set<string>();
 	#ribbonEl: HTMLElement | null = null;
@@ -454,9 +461,30 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 					);
 		this.link.connect();
 		this.#drawStatus();
+		// The Mac app may have set this vault up while the plugin was starting.
+		if (this.link.noMacApp) void this.#connectMacApp();
+	}
+
+	/**
+	 * Obsidian calls this when the plugin's settings change on disk, as when the Compound Mac app sets
+	 * this vault up while it is open. The plugin then connects to the Mac app.
+	 */
+	override onExternalSettingsChange(): void {
+		void this.#connectMacApp();
+	}
+
+	async #connectMacApp(): Promise<void> {
+		if (this.#unloaded || !this.link.noMacApp || !this.#desktop) return;
+		const data = ((await this.loadData()) ?? {}) as { socket?: string };
+		if (this.#unloaded || !data.socket || !this.link.noMacApp) return;
+		this.link.close();
+		this.link = this.#desktop.link(this, data.socket);
+		this.link.connect();
+		this.#drawStatus();
 	}
 
 	override onunload(): void {
+		this.#unloaded = true;
 		this.#phone?.popups.stop();
 		void this.#phone?.app.close();
 		for (const timer of this.#timers) timers.clearInterval(timer);
@@ -1057,7 +1085,10 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 
 	retryLabel(): string | null {
 		const phone = this.#phone?.app;
-		if (!phone) return 'Try again';
+		if (!phone) {
+			if (this.link instanceof NoLink) return null;
+			return this.link.noMacApp ? 'Open compound.doubling.io' : 'Try again';
+		}
 		if (phone.needsWelcome()) return 'Open Compound';
 		switch (phone.phoneState()) {
 			case 'paused':
@@ -1089,6 +1120,10 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 	}
 
 	retry(): void {
+		if (this.link.noMacApp) {
+			this.openUrl(`${macAppSite}/sign-in`);
+			return;
+		}
 		const phone = this.#phone;
 		if (phone) {
 			if (phone.app.needsWelcome()) void phone.showWelcome();

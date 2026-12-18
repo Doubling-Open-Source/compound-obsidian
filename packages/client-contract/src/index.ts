@@ -6,4 +6,5 @@ export * from './limits.ts';
 export * from './plugin.ts';
 export * from './sharing.ts';
 export * from './sign-in.ts';
+export * from './support.ts';
 export * from './sync.ts';

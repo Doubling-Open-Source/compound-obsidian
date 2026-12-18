@@ -55,6 +55,7 @@ export async function startPhone(host: PhoneHost, config: SyncConfig): Promise<P
 	const files = app.vault.adapter as MobileAdapter;
 	const request = requestFetch(config);
 	let phone: PhoneApp | null = null;
+	let settings: PhoneSettingTab | null = null;
 	const link = new PhoneLink(host, () => phone?.sync?.link ?? null, apiVersion);
 	const welcomeViews = () =>
 		app.workspace
@@ -123,28 +124,27 @@ export async function startPhone(host: PhoneHost, config: SyncConfig): Promise<P
 			if (!link.ready) link.connect();
 			closeWelcome();
 			for (const view of welcomeViews()) view.render();
+			settings?.changed();
 			host.changed();
 		}
 	});
 	plugin.registerView(WELCOME_VIEW, (leaf) => new WelcomeView(leaf, phone));
-	plugin.addSettingTab(
-		new PhoneSettingTab(app, plugin, {
-			kind: phone.kind,
-			signedIn: () => phone.signedIn(),
-			account: () => phone.account(),
-			phoneState: () => phone.phoneState(),
-			lastSyncAt: () => phone.lastSyncAt(),
-			paused: () => phone.paused(),
-			setPaused: (paused) => phone.setPaused(paused),
-			syncNow: () => phone.syncNow(),
-			diagnostics: () => phone.diagnostics(),
-			unsent: () => phone.unsent(),
-			signIn: () => {
-				void phone.signIn().then(showWelcome);
-			},
-			signOut: () => phone.signOut()
-		})
-	);
+	settings = new PhoneSettingTab(app, plugin, {
+		kind: phone.kind,
+		signedIn: () => phone.signedIn(),
+		account: () => phone.account(),
+		phoneState: () => phone.phoneState(),
+		lastSyncAt: () => phone.lastSyncAt(),
+		paused: () => phone.paused(),
+		setPaused: (paused) => phone.setPaused(paused),
+		syncNow: () => phone.syncNow(),
+		diagnostics: () => phone.diagnostics(),
+		unsent: () => phone.unsent(),
+		welcomeState: () => phone.welcomeState(),
+		act: (action) => phone.act(action).then(showWelcome),
+		signOut: () => phone.signOut()
+	});
+	plugin.addSettingTab(settings);
 	const popups = new MovePopups(
 		app,
 		() => phone?.sync?.movePopups() ?? [],

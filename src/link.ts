@@ -7,6 +7,7 @@ import {
 } from '@compound/client-contract/plugin';
 import type { Stats } from 'fs';
 import type { Socket } from 'net';
+import { desktopWords } from './phone/screens.ts';
 import * as timers from './timers.ts';
 import { apiVersion } from 'obsidian';
 
@@ -34,18 +35,24 @@ export class Link {
 	#closed = false;
 	ready = false;
 	problem: string | null = null;
+	/**
+	 * The vault's plugin settings name no socket: the Compound Mac app hasn't set this vault up, or
+	 * has since moved to another folder.
+	 */
+	readonly noMacApp: boolean;
 
 	constructor(owner: LinkOwner, path: string | null, node: LinkNode) {
 		this.#owner = owner;
 		this.#path = path;
 		this.#node = node;
+		this.noMacApp = !path;
 	}
 
 	connect(): void {
 		if (this.#closed || this.#socket) return;
 		const path = this.#path;
 		if (!path) {
-			this.problem = 'On a Mac, use the Compound Mac app.';
+			this.problem = desktopWords('mac');
 			return;
 		}
 		// Node can't tell who is at the other end of a socket, so the socket's folder must be private to this person.

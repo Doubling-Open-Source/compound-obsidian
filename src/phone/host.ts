@@ -623,6 +623,7 @@ export class PhoneSync {
 	readonly #followed = new Set<string>();
 	#running = false;
 	#quiet: unknown;
+	#again: unknown;
 	#heardFrom: number | null = null;
 	#lossMore = false;
 	#lossFrom = 0;
@@ -701,6 +702,11 @@ export class PhoneSync {
 						if (await this.work(() => this.push())) {
 							timers.setTimeout(() => this.#poke('disk'), syncLimits.safeSaveHoldMs);
 						}
+						// New notes and files Compound was too busy for go up once it says they can.
+						timers.clearTimeout(this.#again);
+						if (this.#againMs !== null) {
+							this.#again = timers.setTimeout(() => this.#poke('disk'), this.#againMs);
+						}
 					}
 					if (this.#due.held) {
 						this.#due.held = false;
@@ -767,6 +773,7 @@ export class PhoneSync {
 		} finally {
 			this.#running = false;
 			timers.clearTimeout(this.#quiet);
+			timers.clearTimeout(this.#again);
 			this.#listeners?.close();
 			this.#listeners = null;
 			this.#followed.clear();
@@ -806,6 +813,8 @@ export class PhoneSync {
 			work: (job) => this.work(job),
 			push: async () => {
 				await this.push({ skipBeingWritten: false });
+				// The loop's own look sets when to send what Compound was too busy for.
+				if (this.#againMs !== null) this.#poke('disk');
 			},
 			holdsBack: () => this.#holdSending,
 			pokeDisk: () => this.#poke('disk'),
@@ -919,6 +928,7 @@ export class PhoneSync {
 	}
 
 	#atStart = true;
+	#againMs: number | null = null;
 	#holdSending = false;
 
 	async changedSinceRecords(): Promise<string[]> {
@@ -1058,7 +1068,8 @@ export class PhoneSync {
 		}
 		const moves = this.#moves;
 		const deletes = this.store.entries(DELETED);
-		const { waiting } = await this.pusher.push({ skipBeingWritten });
+		const { waiting, againMs } = await this.pusher.push({ skipBeingWritten });
+		this.#againMs = againMs;
 		for (const [path, move] of this.#looked.movedFrom) {
 			if (move <= moves) this.#looked.movedFrom.delete(path);
 		}

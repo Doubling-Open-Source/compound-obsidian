@@ -284,6 +284,9 @@ export class PhoneApp {
 			case 'sign-in':
 				await this.signIn();
 				return;
+			case 'create':
+				await this.signIn(true);
+				return;
 			case 'open-again': {
 				const address = this.#signInFlow().pendingAddress();
 				if (address) this.deps.openUrl(address);
@@ -314,16 +317,16 @@ export class PhoneApp {
 	}
 
 	/** On iPhone the browser opens only before any await, so a sign-in is made ready early. */
-	signIn(): Promise<void> {
-		this.#signingIn ??= this.#startSignIn().finally(() => {
+	signIn(create = false): Promise<void> {
+		this.#signingIn ??= this.#startSignIn(create).finally(() => {
 			this.#signingIn = null;
 		});
 		return this.#signingIn;
 	}
 
-	async #startSignIn(): Promise<void> {
+	async #startSignIn(create: boolean): Promise<void> {
 		const ready = this.#takeReady();
-		if (ready && (await this.#startReady(ready))) return;
+		if (ready && (await this.#startReady(ready, create))) return;
 		await this.#signedOut;
 		if (this.#sync) {
 			if (!this.#confirmed()) await this.#showAccount();
@@ -344,7 +347,7 @@ export class PhoneApp {
 			await this.#open(false);
 			return;
 		}
-		const { address, shortCode } = await this.#signInFlow().start();
+		const { address, shortCode } = await this.#signInFlow().start(create);
 		this.#show({ kind: 'waiting', shortCode });
 		this.deps.openUrl(address);
 		await this.#getReady();
@@ -378,13 +381,13 @@ export class PhoneApp {
 		return ready;
 	}
 
-	async #startReady(ready: ReadySignIn): Promise<boolean> {
+	async #startReady(ready: ReadySignIn, create: boolean): Promise<boolean> {
 		if (this.#vault === null) {
 			this.#vault = ready.vault;
 			this.#signIn = null;
 		}
 		const flow = this.#signInFlow();
-		const { address, shortCode } = flow.begin(ready.attempt);
+		const { address, shortCode } = flow.begin(ready.attempt, create);
 		this.deps.openUrl(address);
 		this.#show({ kind: 'waiting', shortCode });
 		if (ready.setUp) {
@@ -431,7 +434,9 @@ export class PhoneApp {
 		await this.#settingUp?.catch(() => undefined);
 		if (!this.#vault) this.#vault = (await readMarker(this.deps.files))?.vault ?? null;
 		if (!this.#vault) return;
-		const outcome = await this.#signInFlow().link(params, true);
+		const outcome = await this.#signInFlow().link(params, true, () =>
+			this.#show({ kind: 'signing-in' })
+		);
 		switch (outcome.kind) {
 			case 'ignored':
 				return;
@@ -444,13 +449,21 @@ export class PhoneApp {
 				return;
 			case 'trouble': {
 				const shortCode = this.#signInFlow().pendingCode();
-				if (shortCode) this.#show({ kind: 'waiting', shortCode, problem: 'trouble' });
+				this.#show(
+					shortCode ? { kind: 'waiting', shortCode, problem: 'trouble' } : { kind: 'start' }
+				);
 				return;
 			}
 			case 'signed-in':
 				this.#data = { ...this.#data, endedByCompound: false };
 				await this.#saveData();
-				await this.#open(false);
+				try {
+					await this.#open(false);
+				} catch (error) {
+					// The sign-in is kept, so Sign in opens the vault again without the browser.
+					this.#show({ kind: 'start' });
+					throw error;
+				}
 				return;
 		}
 	}

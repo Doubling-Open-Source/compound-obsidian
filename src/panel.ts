@@ -23,7 +23,7 @@ const STATE_WORDS: Record<PluginStatus['state'], string> = {
 	offline: 'Offline. Changes sync when you reconnect.',
 	unavailable: "Can't reach Compound right now.",
 	'signed-out': 'Signed out.',
-	stopped: 'Compound sync stopped. Run compound-sync doctor.'
+	stopped: 'Compound stopped syncing. Open Compound from Applications, or contact support.'
 };
 
 const CHOICE_WORDS = {

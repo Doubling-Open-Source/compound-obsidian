@@ -99,7 +99,7 @@ export interface ApiRoute {
 }
 
 export const deviceCallBudgets = {
-	me: { cost: 4, perHour: 600 },
+	me: { cost: 5, perHour: 600 },
 	sidebar: { cost: 12, perHour: 3_600 },
 	openPage: { cost: 10, perHour: 2_400 },
 	passes: { cost: 10, perHour: 2_000 },
