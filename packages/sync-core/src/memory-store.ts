@@ -3,6 +3,8 @@ import {
 	ASK_KINDS,
 	nodeFields,
 	type NodeRow,
+	type TreeRow,
+	CHILD_ORDER,
 	type NodeState,
 	type NoticeRow,
 	type SyncStore,
@@ -120,6 +122,7 @@ export class MemoryStore implements SyncStore {
 	readonly #own = new Map<string, TimedHash[]>();
 	readonly #starts = new Map<number, StartRow>();
 	#nextNotice = 1;
+	#writes = 0;
 
 	#pending: Change[] = [];
 	#undo: Map<string, Change> | null = null;
@@ -178,6 +181,26 @@ export class MemoryStore implements SyncStore {
 			.map(({ id, kind, filePath, dirPath }) => ({ id, kind, filePath, dirPath }));
 	}
 
+	tree(): TreeRow[] {
+		return [...this.#nodes.values()]
+			.filter((row) => row.state === 'live')
+			.map(({ id, workspace, kind, parent, shared, title, level, filePath, dirPath }) => ({
+				id,
+				workspace,
+				kind,
+				parent,
+				shared,
+				title,
+				level,
+				filePath,
+				dirPath
+			}));
+	}
+
+	writes(): number {
+		return this.#writes;
+	}
+
 	children(parent: string): NodeRow[] {
 		const ids = this.#byParent.get(parent);
 		if (!ids) return [];
@@ -194,6 +217,7 @@ export class MemoryStore implements SyncStore {
 		this.#change(['node', id, null]);
 		this.set(`unsent:${id}`, null);
 		this.set(`deleteDue:${id}`, null);
+		this.set(CHILD_ORDER + id, null);
 	}
 
 	below(id: string): NodeRow[] {
@@ -278,7 +302,7 @@ export class MemoryStore implements SyncStore {
 		if (held?.open === 1) this.#change(['notice', String(held.id), { ...held, open: 0 }]);
 	}
 
-	markNotice(id: number, fields: { open?: number; sent?: number }): void {
+	markNotice(id: number, fields: { open?: number; sent?: number; detail?: string }): void {
 		const held = this.#notices.get(id);
 		if (!held) return;
 		this.#change([
@@ -287,7 +311,8 @@ export class MemoryStore implements SyncStore {
 			{
 				...held,
 				...(fields.open !== undefined ? { open: fields.open } : {}),
-				...(fields.sent !== undefined ? { sent: fields.sent } : {})
+				...(fields.sent !== undefined ? { sent: fields.sent } : {}),
+				...(fields.detail !== undefined ? { detail: fields.detail } : {})
 			}
 		]);
 	}
@@ -426,6 +451,7 @@ export class MemoryStore implements SyncStore {
 	close(): void {}
 
 	#change(change: Change): void {
+		this.#writes++;
 		if (this.#undo) {
 			if (change[0] === 'node' && !this.#nodesBefore) this.#nodesBefore = [...this.#nodes];
 			const at = `${change[0]}\u0000${change[1]}`;

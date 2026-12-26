@@ -1,10 +1,12 @@
 import { stoppedBecause, type NoticeChoice, type PhoneKind } from '@compound/client-contract';
 import type { AnswerWords } from '@compound/sync-core/answers';
 import {
+	copyQuestion,
 	deleteQuestion,
 	forms,
 	fromOf,
 	groupOf,
+	besideOf,
 	movedBackLine,
 	movedBackOf,
 	moveQuestion,
@@ -70,7 +72,7 @@ export function movePopup(store: SyncStore, notice: NoticeRow): MovePopup | null
 	const group = groupOf(store, notice);
 	if (notice.kind === 'move-ask') {
 		const detail = notice.detail ? (JSON.parse(notice.detail) as Record<string, unknown>) : {};
-		const who = whoChanges(detail);
+		const who = whoChanges(detail, placeOf(store, notice));
 		const lines = [
 			who ? `${who.charAt(0).toUpperCase()}${who.slice(1)}.` : 'Nobody gains or loses access.'
 		];
@@ -98,7 +100,7 @@ export function movePopup(store: SyncStore, notice: NoticeRow): MovePopup | null
 		id: notice.id,
 		at: notice.at,
 		title: `Couldn’t move ${namedGroup(group)}`,
-		text: movedBackLine(group, fromOf(notice), why)
+		text: movedBackLine(group, fromOf(notice), why, phoneFolder)
 	};
 }
 
@@ -113,6 +115,7 @@ export function phoneNoticeActions(notice: NoticeRow): NoticeChoice[] {
 		notice.kind === 'move-ask' ||
 		notice.kind === 'delete-ask' ||
 		notice.kind === 'add-local' ||
+		notice.kind === 'copy-ask' ||
 		notice.kind === 'changed-ask' ||
 		notice.kind === 'same-note-ask'
 	) {
@@ -129,6 +132,7 @@ export function phoneNoticeButtons(notice: NoticeRow): Partial<Record<NoticeChoi
 		case 'delete-ask':
 			return { yes: 'Delete', no: 'Keep in Compound' };
 		case 'add-local':
+		case 'copy-ask':
 			return { yes: 'Add to Compound', no: 'Keep in this vault' };
 		case 'stopped':
 			return { yes: 'Sync again' };
@@ -158,6 +162,13 @@ export function phoneNoticeLine(store: SyncStore, notice: NoticeRow, kind: Phone
 			const one = count === 1;
 			return `${count} ${one ? 'file' : 'files'} in this vault ${one ? "isn't" : "aren't"} in Compound. Add ${one ? 'it as a new page' : 'them as new pages'}?`;
 		}
+		case 'copy-ask':
+			return copyQuestion(
+				groupOf(store, notice),
+				String(detail.place),
+				detail.from as string[],
+				device
+			);
 		case 'delete-ask':
 			return deleteQuestion(groupOf(store, notice), phoneFolder);
 		case 'same-note-ask': {
@@ -173,7 +184,7 @@ export function phoneNoticeLine(store: SyncStore, notice: NoticeRow, kind: Phone
 		case 'put-back': {
 			const why = movedBackOf(notice);
 			const group = groupOf(store, notice);
-			if (why) return movedBackLine(group, fromOf(notice), why);
+			if (why) return movedBackLine(group, fromOf(notice), why, phoneFolder);
 			return putBackLine(group, typeof detail.kept === 'string' ? detail.kept : undefined);
 		}
 		case 'move-waiting':
@@ -181,8 +192,10 @@ export function phoneNoticeLine(store: SyncStore, notice: NoticeRow, kind: Phone
 				groupOf(store, notice),
 				typeof detail.place === 'string' ? detail.place : ''
 			);
-		case 'not-uploaded':
-			return `${page} stays on this ${device} and isn't uploaded.`;
+		case 'not-uploaded': {
+			const beside = besideOf(store, notice);
+			return `${page}${beside ? ` in “${beside}”` : ''} stays on this ${device} and isn't uploaded.`;
+		}
 		case 'kept-on-mac':
 			return `${page}: your changes stay on this ${device} only.`;
 		case 'stopped':

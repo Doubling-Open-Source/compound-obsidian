@@ -16,6 +16,8 @@ import type {
 	SaveResults,
 	SyncChanges,
 	SyncChildren,
+	CopyPlace,
+	SyncCopies,
 	SyncMoved,
 	SyncNotice,
 	SyncPageState,
@@ -79,6 +81,7 @@ export interface DeviceCalls {
 		input: { pageIds: string[]; parentId: string; token?: string; canAsk?: true };
 		output: SyncMoved;
 	};
+	syncCopies: { input: { copies: CopyPlace[] }; output: SyncCopies };
 	syncNotice: { input: SyncNotice; output: Record<string, never> };
 	syncSharing: {
 		input: { pageId: string };
@@ -119,6 +122,7 @@ export const deviceCallBudgets = {
 	syncDelete: { cost: 30, perHour: 600 },
 	syncMove: { cost: 36, perHour: 1_200 },
 	syncMoves: { cost: 48, perHour: 600 },
+	syncCopies: { cost: 10, perHour: 1_200 },
 	syncNotice: { cost: 6, perHour: 600 },
 	syncSharing: { cost: 8, perHour: 2_400 }
 } as const satisfies Record<DeviceCallName, Pick<ApiRoute, 'cost' | 'perHour'>>;
@@ -154,6 +158,7 @@ export const deviceCallRoutes: Record<DeviceCallName, ApiRoute> = {
 	syncDelete: route('syncDelete', 'POST', '/sync/pages/:pageId/delete', false),
 	syncMove: route('syncMove', 'POST', '/sync/pages/:pageId/move', false),
 	syncMoves: route('syncMoves', 'POST', '/sync/moves', false),
+	syncCopies: route('syncCopies', 'POST', '/sync/copies', true),
 	syncNotice: route('syncNotice', 'POST', '/sync/notices', false),
 	syncSharing: route('syncSharing', 'GET', '/sync/pages/:pageId/sharing', true)
 };

@@ -8,6 +8,8 @@ declare module 'obsidian' {
 
 	export const Platform: {
 		isDesktopApp: boolean;
+		/** The layout for phones and tablets, also when a Mac tries it out. */
+		isMobile: boolean;
 		isMobileApp: boolean;
 		isIosApp: boolean;
 		isAndroidApp: boolean;
@@ -25,6 +27,7 @@ declare module 'obsidian' {
 	export class Events {
 		on(name: string, callback: (...data: unknown[]) => unknown): EventRef;
 		offref(ref: EventRef): void;
+		trigger(name: string, ...data: unknown[]): void;
 	}
 
 	export interface PluginManifest {
@@ -75,6 +78,7 @@ declare module 'obsidian' {
 	export interface DataAdapter {
 		getBasePath?(): string;
 		exists?(path: string): Promise<boolean>;
+		mkdir(path: string): Promise<void>;
 	}
 
 	export interface MobileAdapter extends DataAdapter {
@@ -121,18 +125,22 @@ declare module 'obsidian' {
 		adapter: DataAdapter;
 		configDir: string;
 		getAbstractFileByPath(path: string): TAbstractFile | null;
+		getRoot(): TFolder;
 		createFolder(path: string): Promise<TFolder>;
+		create(path: string, data: string): Promise<TFile>;
 		on(name: 'rename', callback: (file: TAbstractFile, oldPath: string) => unknown): EventRef;
 		on(name: 'delete' | 'modify' | 'create', callback: (file: TAbstractFile) => unknown): EventRef;
 	}
 
 	export class FileManager {
 		renameFile(file: TAbstractFile, newPath: string): Promise<void>;
+		generateMarkdownLink(file: TFile, sourcePath: string): string;
 	}
 
 	export class Editor {
 		getValue(): string;
 		focus(): void;
+		replaceSelection(replacement: string): void;
 	}
 
 	export interface MarkdownFileInfo {
@@ -175,6 +183,7 @@ declare module 'obsidian' {
 		getIcon(): string;
 		onOpen(): Promise<void>;
 		onClose(): Promise<void>;
+		onResize(): void;
 	}
 
 	export abstract class ItemView extends View {
@@ -195,9 +204,24 @@ declare module 'obsidian' {
 		requestSave(): void;
 	}
 
-	export class WorkspaceLeaf {
+	export interface OpenViewState {
+		active?: boolean;
+		eState?: Record<string, unknown>;
+	}
+
+	export class WorkspaceItem {
+		getRoot(): WorkspaceItem;
+	}
+
+	/** The left or right side: a sidebar on a computer, a drawer on a phone. */
+	export class WorkspaceSide extends WorkspaceItem {
+		collapsed: boolean;
+	}
+
+	export class WorkspaceLeaf extends WorkspaceItem {
 		view: View;
 		setViewState(state: { type: string; active?: boolean }): Promise<void>;
+		openFile(file: TFile, state?: OpenViewState): Promise<void>;
 		detach(): void;
 	}
 
@@ -212,6 +236,19 @@ declare module 'obsidian' {
 		onOpen(): void;
 		onClose(): void;
 		setTitle(title: string): this;
+	}
+
+	export interface Instruction {
+		command: string;
+		purpose: string;
+	}
+
+	export abstract class FuzzySuggestModal<T> extends Modal {
+		setPlaceholder(placeholder: string): void;
+		setInstructions(instructions: Instruction[]): void;
+		abstract getItems(): T[];
+		abstract getItemText(item: T): string;
+		abstract onChooseItem(item: T, evt: MouseEvent | KeyboardEvent): void;
 	}
 
 	export class ButtonComponent {
@@ -263,14 +300,18 @@ declare module 'obsidian' {
 
 	export class Workspace extends Events {
 		layoutReady: boolean;
+		containerEl: HTMLElement;
+		leftSplit: WorkspaceSide;
 		activeEditor: MarkdownFileInfo | null;
 		getActiveFile(): TFile | null;
 		getActiveViewOfType<T extends View>(type: abstract new (...args: never[]) => T): T | null;
 		getLeavesOfType(type: string): WorkspaceLeaf[];
 		iterateAllLeaves(callback: (leaf: WorkspaceLeaf) => unknown): void;
 		getRightLeaf(split: boolean): WorkspaceLeaf | null;
-		getLeaf(newLeaf?: boolean): WorkspaceLeaf;
+		getLeftLeaf(split: boolean): WorkspaceLeaf | null;
+		getLeaf(newLeaf?: PaneType | boolean): WorkspaceLeaf;
 		revealLeaf(leaf: WorkspaceLeaf): Promise<void>;
+		setActiveLeaf(leaf: WorkspaceLeaf, params?: { focus?: boolean }): void;
 		detachLeavesOfType(type: string): void;
 		onLayoutReady(callback: () => unknown): void;
 		on(
@@ -281,14 +322,41 @@ declare module 'obsidian' {
 			name: 'editor-menu',
 			callback: (menu: Menu, editor: Editor, info: MarkdownView | MarkdownFileInfo) => unknown
 		): EventRef;
-		on(name: 'window-open', callback: (win: WorkspaceWindow, window: Window) => unknown): EventRef;
 		on(
-			name: 'layout-change' | 'active-leaf-change' | 'file-open',
-			callback: () => unknown
+			name: 'editor-drop',
+			callback: (evt: DragEvent, editor: Editor, info: MarkdownView | MarkdownFileInfo) => unknown
 		): EventRef;
+		on(name: 'window-open', callback: (win: WorkspaceWindow, window: Window) => unknown): EventRef;
+		on(name: 'layout-change' | 'file-open', callback: () => unknown): EventRef;
+		on(name: 'active-leaf-change', callback: (leaf: WorkspaceLeaf | null) => unknown): EventRef;
 	}
 
+	export type PaneType = 'tab' | 'split' | 'window';
+
+	export class Keymap {
+		static isModEvent(event?: UserEvent | null): PaneType | boolean;
+		pushScope(scope: Scope): void;
+		popScope(scope: Scope): void;
+	}
+
+	/** Keys that count before Obsidian's own shortcuts, while it is pushed. */
+	export class Scope {
+		constructor(parent?: Scope);
+		/** Returning false also stops what the browser does with the key. */
+		register(
+			modifiers: ('Mod' | 'Ctrl' | 'Meta' | 'Shift' | 'Alt')[] | null,
+			key: string | null,
+			func: (evt: KeyboardEvent) => false | void
+		): unknown;
+	}
+
+	export type UserEvent = MouseEvent | KeyboardEvent | TouchEvent | PointerEvent;
+
 	export class App {
+		keymap: Keymap;
+		scope: Scope;
+		loadLocalStorage(key: string): unknown;
+		saveLocalStorage(key: string, data: unknown): void;
 		workspace: Workspace;
 		vault: Vault;
 		fileManager: FileManager;
@@ -299,12 +367,16 @@ declare module 'obsidian' {
 		setTitle(title: string): this;
 		setIcon(icon: string | null): this;
 		setSection(section: string): this;
+		setChecked(checked: boolean | null): this;
 		onClick(callback: (evt: MouseEvent | KeyboardEvent) => unknown): this;
 	}
 
 	export class Menu {
 		addItem(callback: (item: MenuItem) => unknown): this;
 		addSeparator(): this;
+		showAtPosition(position: { x: number; y: number }, doc?: Document): this;
+		showAtMouseEvent(evt: MouseEvent): this;
+		onHide(callback: () => unknown): void;
 	}
 
 	export class Notice {
@@ -312,6 +384,16 @@ declare module 'obsidian' {
 		noticeEl: HTMLElement;
 		hide(): void;
 	}
+
+	/** Shows words beside an element while the pointer is over it. It sets the element's `aria-label`. */
+	export function setTooltip(
+		el: HTMLElement,
+		tooltip: string,
+		options?: { placement?: 'bottom' | 'right' | 'left' | 'top' }
+	): void;
+
+	/** Writes a path the way Obsidian writes them, such as with ordinary spaces. */
+	export function normalizePath(path: string): string;
 
 	export function setIcon(parent: HTMLElement, iconId: string): void;
 
@@ -343,7 +425,6 @@ declare module 'obsidian' {
 }
 
 declare const activeDocument: Document;
-declare const activeWindow: Window;
 
 interface DomElementInfo {
 	cls?: string | string[];
@@ -357,6 +438,10 @@ declare function createEl<K extends keyof HTMLElementTagNameMap>(
 ): HTMLElementTagNameMap[K];
 declare function createDiv(o?: DomElementInfo | string): HTMLDivElement;
 declare function createSpan(o?: DomElementInfo | string): HTMLSpanElement;
+
+interface HTMLElement {
+	setCssProps(props: Record<string, string>): void;
+}
 
 interface Node {
 	createEl<K extends keyof HTMLElementTagNameMap>(

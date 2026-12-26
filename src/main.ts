@@ -6,12 +6,15 @@ import {
 	type Text,
 	type TransactionSpec
 } from '@codemirror/state';
-import { ViewPlugin, type EditorView, type ViewUpdate } from '@codemirror/view';
+import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
 import { pluginLimits } from '@compound/client-contract/limits';
 import type {
 	ClientMessage,
+	MoveYes,
 	NoticeChoice,
+	PluginDeleted,
 	PluginMessage,
+	PluginMoved,
 	PluginStatus
 } from '@compound/client-contract/plugin';
 import { textEdits } from '@compound/text/small-edits';
@@ -25,6 +28,7 @@ import {
 	Plugin,
 	TFile,
 	editorInfoField,
+	type Editor,
 	type Menu,
 	type TAbstractFile,
 	type WorkspaceLeaf
@@ -37,8 +41,11 @@ import type { Desktop } from './desktop.ts';
 import type { LinkOwner } from './link.ts';
 import { desktopWords, phoneStateWords } from './phone/screens.ts';
 import type { PhoneParts } from './phone/start.ts';
+import { itemAt, NO_ANSWER, NOT_A_PAGE_YET, PageActs, type ActsHost } from './page-acts.ts';
+import { CompoundPages, DRAGGED, PAGE_ACTIONS, PAGES_VIEW, type PagesHost } from './page-list.ts';
+import { PageTree, type Renamed } from './page-tree.ts';
 import { markOwn, MergeNotices, watchNotices } from './merge-notice.ts';
-import { CompoundPanel, PANEL_VIEW, type PanelHost } from './panel.ts';
+import { CompoundPanel, connectionLine, PANEL_VIEW, type PanelHost } from './panel.ts';
 import {
 	NewQuestions,
 	QUESTION_NOTICE,
@@ -226,7 +233,14 @@ const STATUS_WORDS: Record<PluginStatus['state'], string> = {
 	stopped: 'Stopped'
 };
 
-export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwner {
+/** Kept once the list has opened by itself in this vault. */
+const PAGES_SEEN = 'compound-pages-seen';
+const PAGES_RENAMED = 'compound-pages-renamed';
+
+export default class CompoundPlugin
+	extends Plugin
+	implements PanelHost, LinkOwner, PagesHost, ActsHost
+{
 	readonly session = Date.now().toString(36);
 	readonly panes = new Set<EditorPane>();
 	readonly bindings = new Map<TFile, Binding>();
@@ -251,7 +265,15 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 	#statusEl: HTMLElement | null = null;
 	readonly #newQuestions = new NewQuestions();
 	#asks = new Map<string, (value: unknown) => void>();
+	/** Ends the moves and deletes that Compound was asked for, when no answer can come any more. */
+	readonly #unanswered = new Set<() => void>();
 	#features = new Set<string>();
+	readonly pageTree = new PageTree();
+	readonly acts = new PageActs(this);
+	#pagesAsked = false;
+	/** The new names as last kept. Null until the ones from last time are read. */
+	#renamedKept: string | null = null;
+	#isDrawerWatched = false;
 	readonly #sharing = new SharingActions({
 		canAsk: () => this.link?.ready === true && this.#features.has('sharing'),
 		ask: (path) => this.#askSharing(path),
@@ -316,6 +338,7 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 			}
 		}
 		this.registerView(PANEL_VIEW, (leaf) => new CompoundPanel(leaf, this));
+		this.registerView(PAGES_VIEW, (leaf) => new CompoundPages(leaf, this));
 		this.registerEditorExtension([this.#viewPlugin(), setNotInHistory, cursorField, formTags]);
 		this.registerMarkdownPostProcessor((element, context) =>
 			hideTagsWhenReading(element, context.frontmatter)
@@ -399,6 +422,8 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		);
 		this.registerEvent(
 			vault.on('rename', (file, oldPath) => {
+				const isRenamed = this.pageTree.rename(oldPath, file.path, !(file instanceof TFile));
+				if (isRenamed) this.#keepRenamed();
 				for (const binding of this.bindings.values()) {
 					if (binding.path === oldPath || binding.path.startsWith(`${oldPath}/`)) {
 						binding.path = file.path + binding.path.slice(oldPath.length);
@@ -420,7 +445,13 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 			})
 		);
 		this.registerEvent(
+			workspace.on('editor-drop', (event, editor, info) =>
+				this.#dropLinks(event, editor, info.file)
+			)
+		);
+		this.registerEvent(
 			vault.on('delete', (file) => {
+				if (this.pageTree.gone(file.path)) this.#keepRenamed();
 				this.link.send({ t: 'deleted', path: file.path });
 				const sync = this.#phone?.app.sync;
 				if (sync) {
@@ -448,6 +479,13 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		);
 		workspace.onLayoutReady(() => {
 			this.#patchUndo();
+			const kept = (this.app.loadLocalStorage(PAGES_RENAMED) as Renamed[] | null) ?? [];
+			this.pageTree.keepRenamed(
+				kept.filter(({ to }) => itemAt(vault, to.file ?? to.folder ?? '') !== null)
+			);
+			this.#renamedKept = JSON.stringify(kept);
+			this.#keepRenamed();
+			for (const view of this.#pageLists()) view.pagesChanged();
 			void this.#phone?.showWelcome();
 		});
 		this.link = this.#phone
@@ -735,6 +773,9 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		this.#leaseMs = m.leaseMs;
 		this.site = m.site;
 		this.#features = new Set(m.features ?? []);
+		this.#pagesAsked = false;
+		this.pagesShown();
+		void this.#showPagesFirstTime();
 		void this.#sharing.refresh(this.#noteViews());
 		for (const binding of [...this.bindings.values(), ...this.retired.values()]) binding.sendBind();
 		this.#openSent = '';
@@ -747,6 +788,8 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 			if (binding.state === 'bound') binding.state = 'lost';
 		}
 		this.#features.clear();
+		this.#pagesAsked = false;
+		for (const end of this.#unanswered) end();
 		this.#sharing.clear();
 		this.#drawStatus();
 	}
@@ -808,9 +851,17 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 			case 'page':
 			case 'answered':
 			case 'sharing':
+			case 'pages-moved':
+			case 'pages-deleted':
 				this.#asks.get(m.reqId)?.(m);
 				this.#asks.delete(m.reqId);
 				return;
+			case 'pages': {
+				this.pageTree.take(m);
+				this.#keepRenamed();
+				for (const view of this.#pageLists()) view.pagesChanged();
+				return;
+			}
 			case 'sharing-changed': {
 				const views = this.#noteViews();
 				this.#sharing.keepOnly(views);
@@ -920,19 +971,22 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		];
 		const isPage = (file: TAbstractFile | null): file is TFile =>
 			file instanceof TFile && file.extension === 'md';
-		const add = (menu: Menu, path: string) => {
+		const add = (menu: Menu, path: string, section?: string) => {
 			for (const action of actions) {
-				menu.addItem((item) =>
+				menu.addItem((item) => {
 					item
 						.setTitle(action.name)
 						.setIcon(action.icon)
-						.onClick(() => void action.run(path))
-				);
+						.onClick(() => void action.run(path));
+					if (section) item.setSection(section);
+				});
 			}
 		};
 		this.registerEvent(
-			this.app.workspace.on('file-menu', (menu, file) => {
-				if (isPage(file)) add(menu, file.path);
+			this.app.workspace.on('file-menu', (menu, file, source) => {
+				// Compound's list also has pages that are only a folder.
+				if (source === PAGES_VIEW) add(menu, file.path, PAGE_ACTIONS);
+				else if (isPage(file)) add(menu, file.path);
 			})
 		);
 		this.registerEvent(
@@ -953,6 +1007,12 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 				}
 			});
 		}
+		this.addCommand({
+			id: 'show-pages',
+			name: 'Show pages',
+			icon: 'list-tree',
+			callback: () => void this.showPages()
+		});
 		this.addCommand({
 			id: 'show-panel',
 			name: 'Show panel',
@@ -976,7 +1036,7 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		});
 		this.link.send({ t: 'ask-page', reqId, path });
 		const m = (await answer) as Extract<ClientMessage, { t: 'page' }> | null;
-		if (!m?.page) this.notice("This file isn't a page in Compound yet.");
+		if (!m?.page) this.notice(NOT_A_PAGE_YET);
 		return m?.page ?? null;
 	}
 
@@ -1043,6 +1103,166 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 	async versionHistory(path: string): Promise<void> {
 		const page = await this.pageOf(path);
 		if (page) this.openUrl(`${page.link}?panel=history`);
+	}
+
+	#pageLists(): CompoundPages[] {
+		return this.app.workspace
+			.getLeavesOfType(PAGES_VIEW)
+			.map((leaf) => leaf.view)
+			.filter((view): view is CompoundPages => view instanceof CompoundPages);
+	}
+
+	/** Compound sends the list only while it is open somewhere. */
+	pagesShown(): void {
+		if (!this.link.ready || !this.#features.has('pages')) return;
+		const isShown = this.#pageLists().length > 0;
+		if (isShown === this.#pagesAsked) return;
+		this.#pagesAsked = isShown;
+		this.link.send({ t: 'show-pages', on: isShown });
+	}
+
+	pagesProblem(): string | null {
+		const problem = this.problem();
+		if (problem) return problem;
+		if (!this.link.ready || this.#features.has('pages')) return null;
+		return 'Update the Compound app on this Mac to see your pages here.';
+	}
+
+	pagesLine(): string | null {
+		return connectionLine(this) ?? this.pagesProblem();
+	}
+
+	/** New names Compound doesn't have yet are kept, so they are there when Obsidian opens again. */
+	#keepRenamed(): void {
+		const { renamed } = this.pageTree;
+		const kept = JSON.stringify(renamed);
+		if (this.#renamedKept === null || kept === this.#renamedKept) return;
+		this.#renamedKept = kept;
+		this.app.saveLocalStorage(PAGES_RENAMED, renamed.length ? renamed : null);
+	}
+
+	/**
+	 * Null when Compound's sync can't be asked, and `noAnswer` when it was asked but didn't answer in a
+	 * minute, or went away first. It may have done it all the same.
+	 */
+	#request<T>(message: (reqId: string) => PluginMessage, noAnswer: T): Promise<T | null> {
+		if (!this.link.ready || !this.#features.has('pages')) return Promise.resolve(null);
+		const reqId = `${this.session}.${this.#nextId++}`;
+		return new Promise((resolve) => {
+			const end = (answer: T) => {
+				timers.clearTimeout(timer);
+				this.#unanswered.delete(giveUp);
+				this.#asks.delete(reqId);
+				resolve(answer);
+			};
+			const giveUp = () => end(noAnswer);
+			const timer = timers.setTimeout(giveUp, 60_000);
+			this.#unanswered.add(giveUp);
+			this.#asks.set(reqId, (m) => end(m as T));
+			this.link.send(message(reqId));
+		});
+	}
+
+	movePages(pages: string[], parent: string, yes?: MoveYes): Promise<PluginMoved | null> {
+		return this.#request(
+			(reqId) => ({
+				...{ t: 'move-pages', reqId, pages, parent },
+				...(yes ? { yes } : {})
+			}),
+			{ isMoved: false, text: NO_ANSWER }
+		);
+	}
+
+	deletePages(pages: string[], inside: string[]): Promise<PluginDeleted | null> {
+		return this.#request((reqId) => ({ t: 'delete-pages', reqId, pages, inside }), {
+			isDeleted: false,
+			text: NO_ANSWER
+		});
+	}
+
+	/** Pages dragged from the list into a note become links, where they are dropped. */
+	#dropLinks(event: DragEvent, editor: Editor, into: TFile | null): void {
+		const dragged = event.dataTransfer?.getData(DRAGGED);
+		if (!dragged || event.defaultPrevented) return;
+		event.preventDefault();
+		const links = (JSON.parse(dragged) as string[]).flatMap((path) => {
+			const file = itemAt(this.app.vault, path);
+			if (!(file instanceof TFile)) return [];
+			return this.app.fileManager.generateMarkdownLink(file, into?.path ?? '');
+		});
+		if (!links.length) return;
+		const text = links.join('\n');
+		const box = (event.target as Element | null)?.closest<HTMLElement>('.cm-editor');
+		const view = box ? EditorView.findFromDOM(box) : null;
+		const at = view?.posAtCoords({ x: event.clientX, y: event.clientY });
+		if (!view || typeof at !== 'number') editor.replaceSelection(text);
+		else {
+			view.dispatch({
+				changes: { from: at, insert: text },
+				selection: { anchor: at + text.length },
+				userEvent: 'input.drop'
+			});
+		}
+		editor.focus();
+	}
+
+	deviceName(): string {
+		if (!Platform.isMobileApp) return 'Mac';
+		if (Platform.isIosApp) return Platform.isTablet ? 'iPad' : 'iPhone';
+		return Platform.isTablet ? 'tablet' : 'phone';
+	}
+
+	openCompound(): void {
+		if (this.site) this.openUrl(this.site);
+	}
+
+	/** The list opens by itself once. After that, what the person keeps open is theirs to choose. */
+	async #showPagesFirstTime(): Promise<void> {
+		if (!this.#features.has('pages') || this.app.loadLocalStorage(PAGES_SEEN)) return;
+		if (Platform.isPhone) return this.#showPagesInDrawer();
+		this.app.saveLocalStorage(PAGES_SEEN, true);
+		// The person may be typing.
+		await this.showPages({ isActive: false });
+	}
+
+	/** On a phone the list would cover the note, so it shows when the person first opens the drawer. */
+	async #showPagesInDrawer(): Promise<void> {
+		if (this.#isDrawerWatched) return;
+		this.#isDrawerWatched = true;
+		await this.showPages({ isActive: false, isRevealed: false });
+		const { workspace } = this.app;
+		const [leaf] = workspace.getLeavesOfType(PAGES_VIEW);
+		if (!leaf || this.#unloaded) return;
+		const first = this.#drawerLeaf();
+		const drawer = new MutationObserver(() => {
+			if (workspace.leftSplit.collapsed) return;
+			drawer.disconnect();
+			this.app.saveLocalStorage(PAGES_SEEN, true);
+			// Another list was asked for when the drawer opens with one that wasn't there before.
+			if (this.#drawerLeaf() === first) void workspace.revealLeaf(leaf);
+		});
+		drawer.observe(workspace.containerEl, { attributeFilter: ['class'] });
+		this.register(() => drawer.disconnect());
+	}
+
+	/** The list that shows in the left drawer. On a phone Obsidian lists no others there. */
+	#drawerLeaf(): WorkspaceLeaf | null {
+		let found: WorkspaceLeaf | null = null;
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (leaf.getRoot() === this.app.workspace.leftSplit) found = leaf;
+		});
+		return found;
+	}
+
+	async showPages({ isActive = true, isRevealed = true } = {}): Promise<void> {
+		const { workspace } = this.app;
+		let leaf: WorkspaceLeaf | null = workspace.getLeavesOfType(PAGES_VIEW)[0] ?? null;
+		if (!leaf) {
+			leaf = workspace.getLeftLeaf(false);
+			if (!leaf) return;
+			await leaf.setViewState({ type: PAGES_VIEW, active: isActive });
+		}
+		if (isRevealed) await workspace.revealLeaf(leaf);
 	}
 
 	async showPanel(): Promise<void> {
@@ -1169,6 +1389,7 @@ export default class CompoundPlugin extends Plugin implements PanelHost, LinkOwn
 		for (const leaf of this.app.workspace.getLeavesOfType(PANEL_VIEW)) {
 			if (leaf.view instanceof CompoundPanel) leaf.view.render();
 		}
+		for (const view of this.#pageLists()) view.refresh();
 	}
 
 	send(m: PluginMessage): void {

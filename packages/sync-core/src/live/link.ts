@@ -78,7 +78,7 @@ export function takeMessage(
 			proto,
 			leaseMs,
 			site,
-			features: ['sharing']
+			features: ['sharing', 'pages']
 		});
 		log('plugin_connected', { pid: conn.pid });
 		return;

@@ -5,18 +5,18 @@ Your Compound workspaces as folders and notes in an Obsidian vault, with live pa
 ## What it does
 
 - **Live notes.** A note you open is live: other people's changes show as they type, with their carets.
-- **Sharing and links.** The file menu and the editor menu have Share…, Copy Compound link, Open in browser and Compound version history. The command palette has the same, and "Compound: Show panel". None has a shortcut. You can set one in Obsidian's settings, under Hotkeys.
+- **Compound's list of pages.** In the left sidebar, laid out as on Compound's website: the workspace menu, Teamspaces, Shared with me and Private, with one row for each page. You can add, rename, move and delete pages there. Compound asks first when a move changes who can open a page. The list opens by itself the first time, and "Compound: Show pages" opens it again. Obsidian's own list stays as it is, under Files.
+- **Sharing and links.** The file menu and the editor menu have Share…, Copy Compound link, Open in browser and Compound version history. The command palette has the same, with "Compound: Show pages" and "Compound: Show panel". None has a shortcut. You can set one in Obsidian's settings, under Hotkeys.
 - **The panel.** It shows "Questions for you", the notes open live, and "Things to know".
 - **The status bar.** It shows Synced, Offline, Can't reach Compound, Signed out or Stopped. Clicking it opens the panel.
 
 ## What you need
 
-- **A Compound account.** The plugin works only with one.
+- **A Compound account.** The plugin works only with one. You can create one at [compound.doubling.io](https://compound.doubling.io).
 - **On a Mac:** the Compound Mac app, installed and signed in. It keeps the vault in step with Compound.
 - **On an iPhone, iPad or Android phone:**
   - Obsidian 1.11.4 or later.
   - A new, empty vault, stored on the phone. The plugin doesn't use a vault that holds other notes, is in iCloud, has Obsidian Sync turned on, or was set up by the Compound Mac app.
-  - Phones turned on for your account by Compound.
 
 ## What it connects to
 

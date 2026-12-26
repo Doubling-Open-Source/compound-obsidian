@@ -17,28 +17,35 @@ import type { SyncConfig } from './config.ts';
 import {
 	BRAKE,
 	CAME_BACK,
+	CHILD_ORDER,
+	topOrder,
 	DELETE_SENT,
 	GOING,
 	GOING_WORKSPACE,
 	LEFT_BEHIND,
 	LOST,
 	LOST_WORKSPACE,
+	MOVED_OUT,
+	OWN_FOLDER,
 	PUT_BACK,
+	PUT_OVER,
+	SAME_FOLDER,
 	type NodeRow,
 	type NoticeRow,
 	type SyncStore,
 	type WorkspaceRow
 } from './store.ts';
 import { sha256Hex } from './hash.ts';
+import { ownFolders, ownFolderSeen, seeOwnFolder } from './own-folders.ts';
 import { hashText, REWRITE, type SyncFolder } from './disk.ts';
 import { layoutWorkspace, nameWorkspaces, type NameRule, type Placed } from './layout.ts';
 import { waitsHere } from './create-key.ts';
 import { sameBytes, utf8Length } from './bytes.ts';
 import type { Progress } from './progress.ts';
 import { joinedTeamspace, Losses, type LossWhy, type SettleReport } from './losses.ts';
-import { Trouble } from './trouble.ts';
+import { StopsSync, Trouble } from './trouble.ts';
 
-export { Trouble };
+export { StopsSync, Trouble };
 
 export interface EngineDeps {
 	db: SyncStore;
@@ -78,6 +85,9 @@ export const emptyReport = (): PassReport => ({
 	conflicts: 0
 });
 
+/** How many looks in a row the disk may refuse to move a folder back before it is left where it is. */
+const REFUSED_LOOKS = 5;
+
 export class Engine {
 	readonly deps: EngineDeps;
 	report = emptyReport();
@@ -94,6 +104,11 @@ export class Engine {
 	skipsFailed: ((id: string, error: unknown) => Promise<boolean>) | null = null;
 	readonly skipped = new Set<string>();
 	movedAway: ((path: string) => boolean) | null = null;
+	/**
+	 * Looks at the folder before pages the person lost access to are removed, so what was copied or
+	 * moved is still known by them.
+	 */
+	lookFirst: (() => Promise<void>) | null = null;
 	readonly waitedForEditor = new Set<string>();
 	onLayout: (() => void) | null = null;
 	onFeed: ((workspace: string, entries: { id: string; tree?: boolean }[]) => void) | null = null;
@@ -164,18 +179,56 @@ export class Engine {
 			.workspaces()
 			.filter((workspace) => workspace.state === 'live' || workspace.folder);
 		const names = nameWorkspaces(named, this.deps.nameOf);
+		let renamed = named.filter(({ id, folder }) => folder && folder !== names.get(id));
+		for (const { id, folder } of [...renamed]) {
+			const isThere = (await this.deps.disk.stat(folder!))?.dir === true;
+			if (isThere && !(await this.#isAnother(OWN_FOLDER + id, folder!))) continue;
+			// It isn't there now. Its pages are known by its new name until the next look finds it.
+			this.#workspaceRenamed(id, folder!, names.get(id)!);
+			renamed = renamed.filter((one) => one.id !== id);
+		}
+		for (let before = -1; before !== renamed.length;) {
+			before = renamed.length;
+			for (const { id, folder } of [...renamed]) {
+				if (!(await this.deps.disk.move(folder!, names.get(id)!))) continue;
+				this.#workspaceRenamed(id, folder!, names.get(id)!);
+				renamed = renamed.filter((one) => one.id !== id);
+			}
+		}
 		for (const workspace of named) {
 			const name = names.get(workspace.id)!;
-			if (workspace.folder && workspace.folder !== name) {
-				if (await this.deps.disk.move(workspace.folder, name))
-					this.#movedPrefix(workspace.folder, name);
-			}
 			db.putWorkspace({ id: workspace.id, folder: name });
-			if (workspace.state === 'live' && !this.movedAway?.(name)) {
+			// One that isn't where it was seen is looked for first. The next look puts it back.
+			const isAway =
+				db.get(OWN_FOLDER + workspace.id) !== null && !(await this.deps.disk.stat(name));
+			if (workspace.state === 'live' && !isAway && !this.movedAway?.(name)) {
 				await this.deps.disk.ensureDir(name);
 			}
 		}
 		return db.workspaces().filter((workspace) => workspace.state === 'live');
+	}
+
+	/**
+	 * A workspace's pages, and its own folders, are known by its new name. Each folder keeps its number,
+	 * so `Shared` is still found and put back when it is somewhere else.
+	 */
+	#workspaceRenamed(id: string, from: string, to: string): void {
+		const { db } = this.deps;
+		for (const own of ownFolders(db).filter((folder) => folder.workspace.id === id)) {
+			const seen = ownFolderSeen(db, own.key);
+			if (seen) seeOwnFolder(db, own, seen.ino, to + own.path.slice(from.length));
+		}
+		this.#movedPrefix(from, to, id);
+	}
+
+	/** Whether a folder at this path isn't the one last seen as this workspace's, or as its `Shared`. */
+	async #isAnother(key: string, path: string): Promise<boolean> {
+		const { db, disk } = this.deps;
+		const seen = ownFolderSeen(db, key);
+		const stat = seen && (await disk.stat(path));
+		if (!stat?.dir || stat.ino === seen?.ino) return false;
+		// Some disks give a folder another number each time it is asked for.
+		return (await disk.stat(path))?.ino === stat.ino;
 	}
 
 	#workspaceBack(id: string): void {
@@ -184,18 +237,20 @@ export class Engine {
 		db.putWorkspace({ id, walked: 0, cursor: null });
 		db.set(`sidebar:${id}`, null);
 		for (const prefix of [LOST_WORKSPACE, BRAKE, GOING_WORKSPACE]) db.set(prefix + id, null);
+		for (const key of db.keys(OWN_FOLDER + id)) db.set(key, null);
+		db.closeNotice(`leaving|${id}`);
 		for (const node of db.nodes(id)) {
 			db.putNode({ id: node.id, state: 'live', childrenVersion: null });
 			this.#clearLoss(node.id);
 		}
 	}
 
-	#movedPrefix(from: string, to: string): void {
+	#movedPrefix(from: string, to: string, workspace?: string): void {
 		const { db } = this.deps;
 		db.moveLocalUnder(from, to);
 		const swap = (path: string | null) =>
 			path && (path === from || path.startsWith(`${from}/`)) ? to + path.slice(from.length) : path;
-		for (const node of db.nodes()) {
+		for (const node of db.nodes(workspace)) {
 			const dirPath = swap(node.dirPath);
 			const filePath = swap(node.filePath);
 			if (dirPath !== node.dirPath || filePath !== node.filePath) {
@@ -307,6 +362,11 @@ export class Engine {
 			if (place && held.state === 'live' && !top.has(held.id)) this.lost(held.id, 'refused');
 		}
 		const sharedIds = sidebar.shared.map((node) => node.id);
+		this.#keepOrder(topOrder(workspace.id, 'shared'), sharedIds);
+		this.#keepOrder(
+			topOrder(workspace.id, 'teamspaces'),
+			(sidebar.teamspaces ?? []).map((node) => node.id).filter((id) => top.has(id))
+		);
 		const listed = new Set(sharedIds);
 		const left = db
 			.nodes(workspace.id)
@@ -393,12 +453,44 @@ export class Engine {
 			.map((node) => node.id);
 		const stored = rows.map((row) => this.#putRow(workspace, parentId, row));
 		db.putNode({ id: parentId, childrenVersion: version });
+		this.#keepOrder(CHILD_ORDER + parentId, [...seen]);
 		if (left.length) {
 			for (let at = 0; at < left.length; at += 100) {
 				await this.lookUp(workspace, left.slice(at, at + 100));
 			}
 		}
 		return stored;
+	}
+
+	#keepOrder(key: string, ids: string[]): void {
+		const order = JSON.stringify(ids);
+		if (this.deps.db.get(key) !== order) this.deps.db.set(key, order);
+	}
+
+	/**
+	 * Asks for the order of a few levels it isn't known for, as after an update from a version that
+	 * didn't keep it. Says whether there are more.
+	 */
+	async learnOrder(most: number): Promise<boolean> {
+		const { db } = this.deps;
+		let left = most;
+		for (const workspace of db.workspaces()) {
+			if (workspace.state !== 'live' || !workspace.walked) continue;
+			if (db.get(topOrder(workspace.id, 'teamspaces')) === null) {
+				db.set(`sidebar:${workspace.id}`, null);
+				await this.#readTop(workspace);
+			}
+			for (const node of db.nodes(workspace.id)) {
+				const isLevel =
+					node.kind === 'teamspace' || node.kind === 'private' || node.count > 0 || node.folder;
+				if (node.state !== 'live' || !isLevel || db.get(CHILD_ORDER + node.id) !== null) continue;
+				if (left-- <= 0) return true;
+				await this.#list(workspace.id, node.id);
+				// Without an answer it isn't asked for again and again.
+				if (db.get(CHILD_ORDER + node.id) === null) db.set(CHILD_ORDER + node.id, '[]');
+			}
+		}
+		return false;
 	}
 
 	#putRow(workspace: string, parent: string | null, row: SyncNode, shared = false): NodeRow {
@@ -481,6 +573,7 @@ export class Engine {
 		const { db } = this.deps;
 		db.set(LOST + id, null);
 		db.set(GOING + id, null);
+		db.set(MOVED_OUT + id, null);
 		db.set(DELETE_SENT + id, null);
 		db.set(CAME_BACK + id, '1');
 	}
@@ -498,6 +591,7 @@ export class Engine {
 		this.#rendered.delete(id);
 		this.holding.delete(id);
 		this.skipped.delete(id);
+		this.#refusals.delete(id);
 	}
 
 	async placeBack(workspace: string, id: string): Promise<void> {
@@ -513,8 +607,9 @@ export class Engine {
 		if (stat?.dir) this.deps.db.set(`${LEFT_BEHIND}${stat.ino}`, path);
 	}
 
-	pathsMoved(from: string, to: string): void {
-		this.#movedPrefix(from, to);
+	/** Notes that a folder is somewhere else now, for one workspace's pages in it or for all. */
+	pathsMoved(from: string, to: string, workspace?: string): void {
+		this.#movedPrefix(from, to, workspace);
 	}
 
 	async #tidyLeftBehind(): Promise<void> {
@@ -552,12 +647,14 @@ export class Engine {
 	}
 
 	async #unchanged(node: NodeRow): Promise<boolean> {
-		if (!node.filePath || node.diskHash === REWRITE) return true;
+		if (!node.filePath) return true;
 		const stat = await this.deps.disk.stat(node.filePath);
 		if (!stat) return true;
 		if (stat.ino === node.ino && stat.size === node.size && stat.mtimeMs === node.mtimeMs) {
 			return true;
 		}
+		// A file that waits to be written again was saved since. The next look reads it first.
+		if (node.diskHash === REWRITE) return false;
 		const bytes = await this.deps.disk.read(node.filePath);
 		return hashText(bytes) === node.diskHash;
 	}
@@ -720,6 +817,12 @@ export class Engine {
 		const { db, disk, config } = this.deps;
 		const workspace = db.workspace(workspaceId);
 		if (!workspace?.folder || workspace.state !== 'live') return;
+		// Another folder is in the place of this one, or it isn't there. The next look sorts that out
+		// before anything in it is taken for this workspace's, and before a new one is made in its place.
+		for (const own of ownFolders(db).filter((folder) => folder.workspace.id === workspaceId)) {
+			if (await this.#isAnother(own.key, own.path)) return;
+			if (db.get(own.key) !== null && !(await disk.stat(own.path))) return;
+		}
 		const rootBytes = utf8Length(config.root);
 		const { placed, tooLong } = layoutWorkspace(db, workspace, rootBytes, this.deps.nameOf);
 		for (const id of tooLong) {
@@ -736,6 +839,8 @@ export class Engine {
 				});
 			}
 		}
+		/** Folders the disk wouldn't move back. */
+		const refused: string[] = [];
 		const away: string[] = [];
 		const isAway = (path: string | null) => {
 			if (path === null) return false;
@@ -750,21 +855,32 @@ export class Engine {
 			if (this.holding.has(id) || this.#isMovedAway(node, place)) continue;
 			if (isAway(place.dir) || isAway(node.dirPath) || isAway(place.file)) continue;
 			if (place.dir && node.dirPath && node.dirPath !== place.dir) {
-				if (await this.#move(node.dirPath, place.dir)) {
+				const moved = await this.#moveOrStay(node, node.dirPath, place.dir, refused);
+				if (moved === 'later') {
+					away.push(nameKey(node.dirPath), nameKey(place.dir));
+					continue;
+				}
+				if (moved) {
 					this.#movedPrefix(node.dirPath, place.dir);
+					this.#folderIsBack(node);
 					this.report.moved++;
+				} else if (await this.#isBack(node, place.dir)) {
+					// Someone put it back first.
+					this.#movedPrefix(node.dirPath, place.dir);
+					this.#folderIsBack(node);
 				} else if (await this.#folderGone(node)) {
 					away.push(nameKey(node.dirPath), nameKey(place.dir));
 					continue;
 				} else {
 					await this.leaveBehind(node.dirPath);
+					if (node.kind !== 'note') this.#keep(node.dirPath, 'not-uploaded', null);
 				}
 			}
 			const now = db.node(id)!;
 			const changed: Partial<NodeRow> = {};
 			if (place.dir) {
 				let stat = await disk.stat(place.dir);
-				if (!stat?.dir && now.dirPath === place.dir && db.get(`${PUT_BACK}${id}`) === null) {
+				if (!stat?.dir && now.dirPath === place.dir && !this.#isMadeAgain(id)) {
 					away.push(nameKey(place.dir));
 					continue;
 				}
@@ -784,24 +900,14 @@ export class Engine {
 			if (now.suffix !== place.suffix) changed.suffix = place.suffix;
 			if (Object.keys(changed).length > 0) db.putNode({ id, ...changed });
 		}
-		const pathOf = (id: string): string | null => {
-			const place = placed.get(id);
-			if (!place) return null;
-			if (place.file) return place.file;
-			const node = db.node(id);
-			return place.dir && node?.kind === 'note' ? `${place.dir}.md` : place.dir;
-		};
-		const webLink = (id: string) => `${config.site.replace(/\/$/, '')}/p/${id}`;
-		const layoutKey = sha256Hex(
-			[...placed].map(([id, place]) => `${id}|${place.dir}|${place.file}\n`).join('')
-		);
+		const { pathOf, webLink, layoutKey } = this.#linksIn(placed);
 		for (const [id, place] of placed) {
 			const node = db.node(id)!;
 			if (node.kind !== 'note' && node.kind !== 'file') continue;
 			if (node.state !== 'live' || this.#isMovedAway(node, place)) continue;
 			if (isAway(place.file) || isAway(node.filePath)) continue;
 			if (node.filePath && node.filePath !== place.file) {
-				if (place.file && (await this.#move(node.filePath, place.file))) {
+				if (place.file && (await this.#moveOrStay(node, node.filePath, place.file, refused))) {
 					db.putNode({ id, filePath: place.file });
 					this.report.moved++;
 				} else if (place.file && (await this.#fileGone(node))) {
@@ -824,12 +930,94 @@ export class Engine {
 			}
 		}
 		await this.#tidyLeftBehind();
+		// Folders just made are known by their number at once, so a move before the next look is seen.
+		for (const own of ownFolders(db)) {
+			if (own.workspace.id !== workspaceId || db.get(own.key) !== null) continue;
+			const stat = await disk.stat(own.path);
+			// One that is known as another's was dragged here, and the next look puts it back.
+			const isAnothers = ownFolders(db).some(
+				({ key }) => ownFolderSeen(db, key)?.ino === stat?.ino
+			);
+			if (stat?.dir && !isAnothers) seeOwnFolder(db, own, stat.ino);
+		}
 		this.onLayout?.();
 	}
 
+	/** How links are written, with every page in its place. */
+	#linksIn(placed: ReadonlyMap<string, Placed>) {
+		const { db, config } = this.deps;
+		const pathOf = (id: string): string | null => {
+			const place = placed.get(id);
+			if (!place) return null;
+			if (place.file) return place.file;
+			const node = db.node(id);
+			return place.dir && node?.kind === 'note' ? `${place.dir}.md` : place.dir;
+		};
+		const webLink = (id: string) => `${config.site.replace(/\/$/, '')}/p/${id}`;
+		const layoutKey = sha256Hex(
+			[...placed].map(([id, place]) => `${id}|${place.dir}|${place.file}\n`).join('')
+		);
+		return { pathOf, webLink, layoutKey };
+	}
+
+	/** Writes these pages' own text again at once, and nothing else. What can't be written now waits. */
+	async writeAgain(ids: readonly string[]): Promise<void> {
+		const { db, config } = this.deps;
+		const nodes = ids.flatMap((id) => db.node(id) ?? []);
+		for (const id of new Set(nodes.map((node) => node.workspace))) {
+			const workspace = db.workspace(id);
+			if (!workspace?.folder || workspace.state !== 'live') continue;
+			const rootBytes = utf8Length(config.root);
+			const { placed } = layoutWorkspace(db, workspace, rootBytes, this.deps.nameOf);
+			const { pathOf, webLink, layoutKey } = this.#linksIn(placed);
+			for (const node of nodes) {
+				const place = placed.get(node.id);
+				if (node.workspace !== id || !place?.file || place.file !== node.filePath) continue;
+				await this.#writeNote(node, place, pathOf, webLink, layoutKey).catch(() => undefined);
+			}
+		}
+	}
+
+	/** Whether a folder that isn't there is to be made again, and not looked for. */
+	#isMadeAgain(id: string): boolean {
+		const mark = this.deps.db.get(`${PUT_BACK}${id}`);
+		return mark !== null && mark !== SAME_FOLDER;
+	}
+
+	/** A folder found away from its place is back in it, with every folder in it. */
+	#folderIsBack(node: NodeRow): void {
+		const { db } = this.deps;
+		if (db.get(`${PUT_BACK}${node.id}`) !== SAME_FOLDER) return;
+		for (const { id } of [node, ...db.below(node.id)]) {
+			if (db.get(`${PUT_BACK}${id}`) === SAME_FOLDER) db.set(`${PUT_BACK}${id}`, null);
+		}
+	}
+
+	/** Whether a folder is no longer where it was last seen. The next look finds where it went. */
 	async #folderGone(node: NodeRow): Promise<boolean> {
-		if (!node.dirPath || this.deps.db.get(`${PUT_BACK}${node.id}`) !== null) return false;
+		if (!node.dirPath || this.#isMadeAgain(node.id)) return false;
 		return !(await this.deps.disk.stat(node.dirPath))?.dir;
+	}
+
+	/** Whether the folder in this place is this page's own, and no longer where it was last seen. */
+	async #isBack(node: NodeRow, place: string): Promise<boolean> {
+		if (!node.dirPath || node.dirIno === null) return false;
+		const there = await this.deps.disk.stat(place);
+		if (!there?.dir || there.ino !== node.dirIno) return false;
+		return (await this.deps.disk.stat(node.dirPath)) === null;
+	}
+
+	/** Moves a folder or file back where it was. False when the disk won't. */
+	async moveBack(from: string, to: string): Promise<boolean> {
+		const { disk } = this.deps;
+		if ((await disk.stat(to)) !== null) return false;
+		try {
+			const above = to.split('/').slice(0, -1).join('/');
+			if (above) await disk.ensureDir(above);
+			return await this.#move(from, to);
+		} catch {
+			return false;
+		}
 	}
 
 	async #fileGone(node: NodeRow): Promise<boolean> {
@@ -841,6 +1029,57 @@ export class Engine {
 	#isMovedAway(node: NodeRow, place: Placed): boolean {
 		return [node.dirPath, node.filePath, place.dir, place.file].some(
 			(path) => path !== null && this.movedAway?.(path) === true
+		);
+	}
+
+	/** How many looks in a row the disk wouldn't move a teamspace's folder back, by its id. */
+	readonly #refusals = new Map<string, number>();
+
+	/**
+	 * Moves a folder or file to its place. A teamspace's folder that is to go back, and that the disk
+	 * won't move, waits for the next looks: until then it is still that teamspace's, where it is. If
+	 * the disk keeps refusing, it stays, with anything in it that won't move by itself. Any other
+	 * error ends the look, and the next one tries again.
+	 */
+	async #moveOrStay(
+		node: NodeRow,
+		from: string,
+		to: string,
+		refused: string[]
+	): Promise<boolean | 'later'> {
+		const above = (path: string) => nameKey(path.split('/').slice(0, -1).join('/'));
+		const goesBack =
+			(node.kind === 'teamspace' || node.kind === 'private') &&
+			(this.deps.db.get(`${PUT_BACK}${node.id}`) === SAME_FOLDER || above(from) !== above(to));
+		try {
+			const moved = await this.#move(from, to);
+			if (!moved && goesBack) {
+				const { disk } = this.deps;
+				// An editor with one of its notes open may say no for a moment.
+				const isStill = (await disk.stat(from))?.dir === true && (await disk.stat(to)) === null;
+				if (isStill) throw new Error('The folder was not moved.');
+			}
+			this.#refusals.delete(node.id);
+			return moved;
+		} catch (error) {
+			if (goesBack) {
+				const times = (this.#refusals.get(node.id) ?? 0) + 1;
+				this.#refusals.set(node.id, times);
+				if (times < REFUSED_LOOKS) return 'later';
+				refused.push(`${from}/`);
+			} else if (!refused.some((folder) => from.startsWith(folder))) throw error;
+			this.deps.log('sync_folder_not_moved', {
+				page: node.id,
+				code: (error as { code?: string }).code ?? null
+			});
+			return false;
+		}
+	}
+
+	/** Whether a folder waits for the disk to let it be moved back. */
+	get waitsToMoveBack(): boolean {
+		return [...this.#refusals].some(
+			([id, times]) => times < REFUSED_LOOKS && this.deps.db.node(id)?.state === 'live'
 		);
 	}
 
@@ -880,13 +1119,23 @@ export class Engine {
 		}
 		const stat = await disk.stat(file);
 		if (!stat && node.filePath === file && node.diskHash !== REWRITE) return;
+		// It was gone and is there again. The next look reads it before anything is written over it.
+		if (
+			stat &&
+			node.filePath === file &&
+			node.diskHash === REWRITE &&
+			db.get(CAME_BACK + node.id) !== null
+		) {
+			return;
+		}
 		const others = node.diskHash === REWRITE && node.ino === null;
 		if (stat && node.filePath === file && !others) {
 			if (hash === node.diskHash && stat.ino === node.ino && stat.size === node.size) {
 				if (node.baseText !== node.cloudText) db.putNode({ id: node.id, baseText: node.cloudText });
 				return;
 			}
-			if (!(await this.#unchanged(node))) return;
+			// Moved away since, perhaps with an edit in it. The next look finds where it went.
+			if (!(await this.#unchanged(node)) || !(await disk.stat(file))) return;
 			if (hash === node.diskHash) {
 				db.putNode({
 					id: node.id,
@@ -946,6 +1195,8 @@ export class Engine {
 			size: written.size,
 			mtimeMs: written.mtimeMs
 		});
+		// What is typed from here on is typed in the page's own text.
+		if (node.diskHash === REWRITE) db.set(PUT_OVER + node.id, null);
 		this.report.written++;
 	}
 

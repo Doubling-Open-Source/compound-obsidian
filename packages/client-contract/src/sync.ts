@@ -115,6 +115,24 @@ export interface MoveAsk {
 	plan?: string;
 }
 
+/**
+ * A copy a device is about to send: a page, or a teamspace or Private that something was made in, and
+ * where the copy goes. With `over`, it takes the place of that page's own text.
+ */
+export interface CopyPlace {
+	pageId: string;
+	placeId: string;
+	over?: true;
+}
+
+/**
+ * Of those copies, the ones that somebody could read there who can't open the page itself. `from` is
+ * the page above that keeps its own people, or the page itself.
+ */
+export interface SyncCopies {
+	shown: { pageId: string; placeId: string; from?: string }[];
+}
+
 export type SyncMoved = { status: 'moved' } | { status: 'confirm'; ask: MoveAsk };
 
 export type SyncNoticeKind =
@@ -130,12 +148,15 @@ export function stoppedBecause(reason: StopReason | null | undefined): string {
 		: 'it changed too often';
 }
 
-export type MovedBackReason = 'other-workspace' | 'changes-access' | 'needs-full' | 'moved-back';
+export type MovedBackReason =
+	'other-workspace' | 'changes-access' | 'needs-full' | 'own-place' | 'removed' | 'moved-back';
 
 export const movedBackReasons = [
 	'other-workspace',
 	'changes-access',
 	'needs-full',
+	'own-place',
+	'removed',
 	'moved-back'
 ] as const satisfies readonly MovedBackReason[];
 

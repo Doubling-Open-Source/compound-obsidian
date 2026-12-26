@@ -53,6 +53,7 @@ export type RefusedReason =
 	| 'reports-today'
 	| 'requests-today'
 	| 'page-requests-today'
+	| 'asking-off'
 	| 'wrong-name'
 	| 'already-answered'
 	| 'not-a-form'

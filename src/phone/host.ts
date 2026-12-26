@@ -9,7 +9,7 @@ import { GrowingWait } from '@compound/text/waits';
 import { androidDiskName, nameKey } from '@compound/text/safe-paths';
 import { Api, Cloud, type DeviceBudget } from '@compound/sync-core/cloud';
 import type { SyncConfig } from '@compound/sync-core/config';
-import { Engine, Trouble } from '@compound/sync-core/engine';
+import { Engine, StopsSync, Trouble } from '@compound/sync-core/engine';
 import { SignalListeners } from '@compound/sync-core/listeners';
 import { fromBase64, toBase64 } from '@compound/sync-core/bytes';
 import {
@@ -20,7 +20,7 @@ import {
 } from '@compound/sync-core/memory-store';
 import { Progress } from '@compound/sync-core/progress';
 import { Pusher } from '@compound/sync-core/push';
-import { answerNotice, useMineNotice } from '@compound/sync-core/answers';
+import { answerNotice, deletePages, movePages, useMineNotice } from '@compound/sync-core/answers';
 import { Bridge } from '@compound/sync-core/live/bridge';
 import { InProcessLink } from '@compound/sync-core/live/in-process';
 import { REWRITE, type Scan } from '@compound/sync-core/disk';
@@ -102,14 +102,14 @@ class LookedFolder extends PhoneFolder {
 	}
 }
 
-export class RecordsUnsaved extends Error {
+export class RecordsUnsaved extends StopsSync {
 	constructor() {
 		super("Compound can't save its records on this phone. Restart Obsidian.");
 		this.name = 'RecordsUnsaved';
 	}
 }
 
-export class StoppedForPhone extends Error {
+export class StoppedForPhone extends StopsSync {
 	readonly why: 'update' | 'not-allowed';
 	constructor(why: 'update' | 'not-allowed') {
 		super(
@@ -122,14 +122,14 @@ export class StoppedForPhone extends Error {
 	}
 }
 
-export class PhoneSignedOut extends Error {
+export class PhoneSignedOut extends StopsSync {
 	constructor() {
 		super('This phone is signed out of Compound.');
 		this.name = 'PhoneSignedOut';
 	}
 }
 
-export class PhoneClosed extends Error {
+export class PhoneClosed extends StopsSync {
 	constructor() {
 		super("This phone's sync is closed.");
 		this.name = 'PhoneClosed';
@@ -232,6 +232,9 @@ export class PhoneSync {
 			holdsMissing: (path) => this.folder.heldForAsk(path),
 			saveRecords: () => this.save()
 		});
+		this.engine.lookFirst = async () => {
+			await this.push();
+		};
 		this.progress = new Progress(deps.now);
 		this.engine.progress = this.progress;
 		if (deps.oldCopiesGone) {
@@ -694,7 +697,9 @@ export class PhoneSync {
 					if (this.#lossLeft() === 0) {
 						this.#lossMore = false;
 						this.#lossFrom = this.deps.now() + syncLimits.lossShortestGapMs;
-						this.#lossMore = (await this.work(() => this.engine.settleLosses())).more;
+						const report = await this.work(() => this.engine.settleLosses());
+						this.#lossMore = report.more;
+						if (report.looked) this.#due.disk = true;
 					}
 					if (this.#due.disk) {
 						this.#due.disk = false;
@@ -794,6 +799,7 @@ export class PhoneSync {
 			engine: this.engine,
 			disk: this.folder,
 			pusher: this.pusher,
+			openText: (page: string) => this.bridge?.openText(page) ?? null,
 			ensureSignedIn: async () => {
 				if (!this.#signedInAt) await this.session();
 			}
@@ -835,6 +841,16 @@ export class PhoneSync {
 				);
 				this.#poke('disk');
 				return text;
+			},
+			movePages: async (pages, parent, yes) => {
+				const done = await this.work(() => movePages(parts, pages, parent, yes, words));
+				if (done.isMoved) this.#poke('disk');
+				return done;
+			},
+			deletePages: async (pages, inside) => {
+				const done = await this.work(() => deletePages(parts, pages, inside, words));
+				this.#poke('disk');
+				return done;
 			},
 			status: () => this.panelStatus(),
 			stoppedNotice: (notice) => phoneStoppedLine(this.store, notice, deps.kind),
@@ -1086,7 +1102,9 @@ export class PhoneSync {
 			const path = key.slice(DELETED.length);
 			if (this.store.get(key) !== value) continue;
 			const page = pages.get(path);
-			const waits = page !== undefined && this.engine.holding.has(page);
+			const waits =
+				this.pusher.removedFolders.has(path) ||
+				(page !== undefined && this.engine.holding.has(page));
 			if (!waits || (await this.deps.files.stat(path))) this.store.set(key, null);
 		}
 		await this.save();

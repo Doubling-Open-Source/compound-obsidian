@@ -107,6 +107,38 @@ export const FROM_BEFORE = 'fromBefore:';
 export const LEFT_BEHIND = 'leftBehind:';
 
 export const PUT_BACK = 'putBack:';
+/**
+ * What `PUT_BACK` holds for a folder found away from its place. That same folder goes back, and no
+ * new one is made while it is somewhere else.
+ */
+export const SAME_FOLDER = 'same';
+/** Why a file or folder stays here: it is a copy the person hasn't said yes to, or is in one. */
+export const COPY_HELD = 'copy-held';
+/** By number on disk, a copied folder or note that waits for an answer, or stays here after a no. */
+export const COPY = 'copy:';
+/** What a note that waits says, or one that stays, by its number on disk. */
+export const COPY_TEXT = 'copyText:';
+/** By number on disk, a copied folder or note that the person said may go up. */
+export const COPY_YES = 'copyYes:';
+/**
+ * By page, the text of one that left the device a moment ago because the person lost access, as a
+ * copy of it may only be found now.
+ */
+export const LEFT_HERE = 'leftHere:';
+/**
+ * The text of a page from another place whose file replaced this page's, until this page's own text is
+ * written again.
+ */
+export const PUT_OVER = 'putOver:';
+/** By page, the number its file had before a new file with an edit not sent yet took its place. */
+export const OLD_NUMBER = 'oldNumber:';
+/** By page, one the person moved out of its workspace's folder after losing access to it there. */
+export const MOVED_OUT = 'movedOut:';
+/** By page, a folder made here a moment ago, as more of the same copy may be on its way into it. */
+export const MADE_HERE = 'madeHere:';
+
+/** By workspace, the number on disk of its folder, or of `Shared` in it, and where it was seen. */
+export const OWN_FOLDER = 'ownFolder:';
 
 export const LOST = 'lost:';
 
@@ -121,6 +153,18 @@ export const BRAKE = 'brake:';
 export const DELETE_SENT = 'deleteSent:';
 
 export const CAME_BACK = 'cameBack:';
+
+/** The pages under a page, a teamspace or Private, in the website's order. */
+export const CHILD_ORDER = 'order:';
+
+export const topOrder = (workspace: string, part: 'teamspaces' | 'shared'): string =>
+	`${CHILD_ORDER}${part}:${workspace}`;
+
+/** A live page, teamspace or Private, without its text. */
+export type TreeRow = Pick<
+	NodeRow,
+	'id' | 'workspace' | 'kind' | 'parent' | 'shared' | 'title' | 'level' | 'filePath' | 'dirPath'
+>;
 
 export const DELETING = 'deleting:';
 
@@ -137,6 +181,7 @@ export const ASK_KINDS = [
 	'move-ask',
 	'delete-ask',
 	'add-local',
+	'copy-ask',
 	'stopped',
 	'changed-ask',
 	'same-note-ask'
@@ -155,6 +200,9 @@ export interface SyncStore {
 	node(id: string): NodeRow | null;
 	nodes(workspace?: string): NodeRow[];
 	paths(): Pick<NodeRow, 'id' | 'kind' | 'filePath' | 'dirPath'>[];
+	tree(): TreeRow[];
+	/** Grows with every write, so nothing is worked out again when nothing changed. */
+	writes(): number;
 	children(parent: string): NodeRow[];
 	putNode(row: Partial<NodeRow> & Pick<NodeRow, 'id'>): NodeRow;
 	removeNode(id: string): void;
@@ -166,7 +214,7 @@ export interface SyncStore {
 	notices(open?: boolean): NoticeRow[];
 	unsentNotices(): NoticeRow[];
 	closeNotice(key: string): void;
-	markNotice(id: number, fields: { open?: number; sent?: number }): void;
+	markNotice(id: number, fields: { open?: number; sent?: number; detail?: string }): void;
 	keepLocal(path: string, reason: string, at: number): boolean;
 	localReason(path: string): string | null;
 	moveLocalUnder(from: string, to: string): void;

@@ -26,6 +26,8 @@ const STATE_WORDS: Record<PluginStatus['state'], string> = {
 	stopped: 'Compound stopped syncing. Open Compound from Applications, or contact support.'
 };
 
+const CONNECTING = 'Connecting to Compound sync…';
+
 const CHOICE_WORDS = {
 	yes: 'Yes',
 	no: 'No',
@@ -40,6 +42,19 @@ export function ago(at: number, now: number): string {
 	const hours = Math.round(minutes / 60);
 	if (hours < 24) return `${hours}h ago`;
 	return hours < 48 ? 'yesterday' : `${Math.round(hours / 24)}d ago`;
+}
+
+const stateLine = (host: Pick<PanelHost, 'stateWords'>, { state }: PluginStatus): string =>
+	host.stateWords?.(state) ?? STATE_WORDS[state];
+
+/** What is wrong with the connection to Compound, or null while everything syncs. */
+export function connectionLine(
+	host: Pick<PanelHost, 'problem' | 'status' | 'stateWords'>
+): string | null {
+	const status = host.status();
+	const problem = host.problem();
+	if (problem || !status) return problem ?? CONNECTING;
+	return status.state === 'synced' ? null : stateLine(host, status);
 }
 
 function pageWords(page: PluginPage): string {
@@ -120,11 +135,10 @@ export class CompoundPanel extends ItemView {
 			return;
 		}
 		if (!status) {
-			words.textContent = 'Connecting to Compound sync…';
+			words.textContent = CONNECTING;
 			return;
 		}
-		words.textContent =
-			progressLine(status) ?? this.#host.stateWords?.(status.state) ?? STATE_WORDS[status.state];
+		words.textContent = progressLine(status) ?? stateLine(this.#host, status);
 		if (status.lastSyncAt) {
 			const when = el(root, 'div', 'compound-panel-when');
 			when.textContent = `Last synced ${ago(status.lastSyncAt, Date.now())}`;

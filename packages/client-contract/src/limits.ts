@@ -57,7 +57,8 @@ export const sharedLimits = {
 	syncSavesPerCall: 20,
 	syncSaveBodyBytes: 2_097_152,
 
-	syncMovesPerCall: 20
+	syncMovesPerCall: 20,
+	syncCopiesPerCall: 50
 } as const;
 
 export const clientLimits = {
@@ -165,6 +166,7 @@ export const pluginLimits = {
 	livePagesMost: 100,
 	cursorEveryMs: 1_000,
 	statusEveryMs: 1_000,
+	orderLevelsAtOnce: 3,
 	logMost: 4_000,
 	sharingKeepMs: 300_000,
 	sharingQuietMs: 2_000

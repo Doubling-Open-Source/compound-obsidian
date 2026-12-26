@@ -19,19 +19,35 @@ import {
 } from '@compound/text/safe-paths';
 import {
 	CAME_BACK,
+	COPY_HELD,
 	DELETE_SENT,
 	DELETING,
 	FROM_BEFORE,
 	LEFT_BEHIND,
+	MOVED_OUT,
+	OWN_FOLDER,
+	OLD_NUMBER,
 	PUT_BACK,
+	PUT_OVER,
+	SAME_FOLDER,
 	stopDetail,
 	stopReasonOf,
 	type NodeRow,
 	type NoticeRow
 } from './store.ts';
+import { Copies, identity, rememberNumber, rememberText, rootOf } from './copies.ts';
+import { ShownCopies } from './shown.ts';
 import { hashText, REWRITE, type FileFacts, type Scan } from './disk.ts';
 import { Trouble, type Engine } from './engine.ts';
 import { GONE, SHARED } from './layout.ts';
+import {
+	ownFolders,
+	ownFolderSeen,
+	seeOwnFolder,
+	Whereabouts,
+	type OwnFolder,
+	type OwnFolderSeen
+} from './own-folders.ts';
 import {
 	forgetCreate,
 	keepCreate,
@@ -47,15 +63,29 @@ type Entry = FileFacts & { dir: boolean };
 
 const LEFT_BEHIND_FORGOTTEN_MS = 10 * 60_000;
 
-const TOLD_KEPT = new Set(['not-uploaded', 'kept-on-mac']);
+/** How long files may still arrive in a folder the person was told stays here. */
+const STILL_ARRIVING_MS = 10 * 60_000;
 
-const identity = (entry: Entry): string => `${entry.dir ? 'd' : 'f'}${entry.ino}`;
+const isOwnPlace = (node: NodeRow) => node.kind === 'teamspace' || node.kind === 'private';
+
+/** A page that was gone and is to be written again, and one that the client has set out to write. */
+const GONE_BEFORE = '1';
+const WRITTEN_AGAIN = '2';
+
+const TOLD_KEPT = new Set(['not-uploaded', 'kept-on-mac']);
 
 interface Change {
 	node: NodeRow;
 	path: string;
 	text: string;
 	facts?: FileFacts;
+}
+
+interface ChangedFile {
+	node: NodeRow;
+	path: string;
+	bytes: Uint8Array;
+	facts: FileFacts;
 }
 
 const isNotePath = (path: string) => splitExtension(baseName(path)).ext.toLowerCase() === '.md';
@@ -67,6 +97,8 @@ interface Move {
 	part: 'file' | 'dir';
 	to: string;
 	from: string;
+	/** The number on disk of what moved. */
+	ino: number;
 }
 
 interface ReadyMove {
@@ -85,6 +117,9 @@ interface DeleteAsk {
 }
 
 type PutBackWhy = MovedBack;
+
+/** How many files in each other's places are followed to put them all back. */
+const MOST_SWAPPED = 50;
 
 interface PutBacks {
 	why: PutBackWhy | null;
@@ -107,6 +142,9 @@ export interface Pushed {
 	againMs: number | null;
 }
 
+/** How many times the folder is read when something in it moves meanwhile. */
+const SCAN_TRIES = 3;
+
 export class Pusher {
 	readonly #engine: Engine;
 	readonly #missingSince = new Map<string, number>();
@@ -128,6 +166,8 @@ export class Pusher {
 	readonly #confirmsDelete: ((path: string) => boolean) | null;
 	readonly #holdsMissing: ((path: string) => boolean) | null;
 	readonly #saveRecords: (() => Promise<void>) | null;
+	readonly #copies: Copies;
+	readonly #shown: ShownCopies;
 
 	constructor(
 		engine: Engine,
@@ -138,9 +178,20 @@ export class Pusher {
 		} = {}
 	) {
 		this.#engine = engine;
+		const { db: store, api, now } = engine.deps;
+		this.#shown = new ShownCopies(store, (input) => api.call('syncCopies', input), now);
+		this.#copies = new Copies(store, {
+			read: (path) => engine.deps.disk.read(path),
+			numbersArePaths: engine.deps.disk.numbersArePaths === true,
+			sentHash: (path, text) => textHash(this.#cloudForm(path, text)),
+			shown: (copies) => this.#shown.ask(copies)
+		});
 		this.#confirmsDelete = hooks.confirmsDelete ?? null;
 		this.#holdsMissing = hooks.holdsMissing ?? null;
 		this.#saveRecords = hooks.saveRecords ?? null;
+		engine.lookFirst = async () => {
+			await this.push({ skipBeingWritten: true });
+		};
 		const { db } = engine.deps;
 		for (const key of db.keys(DELETE_DUE)) {
 			const id = key.slice(DELETE_DUE.length);
@@ -176,7 +227,9 @@ export class Pusher {
 		const { db, disk, now } = this.#deps;
 		const clock = options.clock ?? (() => performance.now());
 		const lookFrom = clock();
-		const scan = await disk.scan();
+		const { scan: found, away, lost } = await this.#ownFoldersBack(await this.#scan());
+		let scan = found;
+		if (await this.#undoReplaced(scan)) scan = await this.#scan();
 		if (scan.truncated) {
 			db.addNotice({
 				kind: 'too-many',
@@ -210,13 +263,10 @@ export class Pusher {
 				.map((workspace) => [nameKey(workspace.folder!), workspace])
 		);
 
-		const changed: Change[] = [];
-		const changedFiles: {
-			node: NodeRow;
-			path: string;
-			bytes: Uint8Array;
-			facts: FileFacts;
-		}[] = [];
+		const numbers = new Map<number, string>();
+		for (const [path, { dir, ino }] of scan) if (!dir) numbers.set(ino, path);
+		let changed: Change[] = [];
+		let changedFiles: ChangedFile[] = [];
 		const missing: { node: NodeRow; part: 'file' | 'dir'; path: string }[] = [];
 		const leased = this.#engine.leased;
 		const beingWritten = new Set<string>();
@@ -234,7 +284,8 @@ export class Pusher {
 				} else if (
 					found.entry.ino !== node.ino ||
 					found.entry.size !== node.size ||
-					found.entry.mtimeMs !== node.mtimeMs
+					found.entry.mtimeMs !== node.mtimeMs ||
+					(node.diskHash === REWRITE && db.get(CAME_BACK + node.id) !== null)
 				) {
 					if (node.kind === 'file' && this.#isBusy('file')) {
 						held.add('file');
@@ -248,6 +299,29 @@ export class Pusher {
 						!this.#beingWritten.has(node.id) &&
 						!sameFacts(found.entry, await disk.stat(found.path));
 					const hash = hashText(bytes);
+					// An app that saves by putting a new file in its place gives it another number. The page is
+					// still known by it when the file is moved before the change has been sent. While the old
+					// one is still in the folder, this is another file with the name the page had.
+					const { ino } = found.entry;
+					const isChanged = found.entry.size !== node.size || found.entry.mtimeMs !== node.mtimeMs;
+					const isAnothers = () =>
+						nodes.some(
+							(other) => other.id !== node.id && other.state === 'live' && other.ino === ino
+						);
+					// In the place of another page, its number may have been given to that page's new file. A
+					// page that is leaving the device takes the new one then, so that both are still known.
+					const itsOld = node.ino === null ? undefined : numbers.get(node.ino);
+					const isElsewhere =
+						itsOld !== undefined && (node.state === 'live' || !known.has(nameKey(itsOld)));
+					if (
+						ino !== node.ino &&
+						isChanged &&
+						!isElsewhere &&
+						(node.state !== 'live' || !isAnothers())
+					) {
+						if (hash !== node.diskHash) rememberNumber(db, node);
+						db.putNode({ id: node.id, ino });
+					}
 					const lateSave =
 						!writing &&
 						node.kind === 'note' &&
@@ -256,6 +330,7 @@ export class Pusher {
 					if (writing) {
 						beingWritten.add(node.id);
 					} else if (hash === node.diskHash) {
+						db.set(OLD_NUMBER + node.id, null);
 						db.putNode({ id: node.id, ...facts(found.entry) });
 					} else if (lateSave) {
 						// A save Obsidian made as it closed the note: Compound's text is written back over it.
@@ -278,12 +353,28 @@ export class Pusher {
 			}
 		}
 		const lookedMs = clock() - lookFrom;
+		// Before anything is sent, so that it is done without a connection too.
+		const goneFiles = scan.truncated ? [] : missing.filter(({ part }) => part === 'file');
+		const goneNodes = goneFiles.map(({ node }) => node);
+		const { over, unsure } = await this.#putBackOver(changed, changedFiles, scan, goneNodes);
+		// Until Compound has said who could read them, these are looked at again as they are now.
+		if (beingWritten.size === 0 && !scan.truncated && unsure.size === 0) {
+			this.#copies.noteGone(goneNodes);
+		}
+		const isLeft = ({ node }: { node: NodeRow }) => !over.has(node.id) && !unsure.has(node.id);
+		changed = changed.filter(isLeft);
+		changedFiles = changedFiles.filter(isLeft);
 		const own = new Set<string>();
 		for (const workspace of workspaceFolders.values()) {
 			own.add(nameKey(workspace.folder!));
 			own.add(nameKey(`${workspace.folder}/${SHARED}`));
 			own.add(nameKey(`${workspace.folder}/${GONE}`));
 		}
+		for (const path of away) {
+			for (const name of ['', `/${SHARED}`, `/${GONE}`]) own.add(nameKey(path + name));
+		}
+		const time = now();
+		this.#copies.follow(scan, known, nodes, time);
 		const fresh = [...scan].filter(
 			([path]) => !known.has(nameKey(path)) && !own.has(nameKey(path))
 		);
@@ -321,7 +412,8 @@ export class Pusher {
 			const match =
 				ino !== null ? byIno.get(`${item.part === 'dir' ? 'd' : 'f'}${ino}`) : undefined;
 			if (match) {
-				moves.push({ node: item.node, part: item.part, to: match[0], from: item.path });
+				const [to, { ino }] = match;
+				moves.push({ node: item.node, part: item.part, to, from: item.path, ino });
 				byIno.delete(`${item.part === 'dir' ? 'd' : 'f'}${ino}`);
 			} else stillMissing.push(item);
 		}
@@ -337,7 +429,7 @@ export class Pusher {
 					if (!match) continue;
 					const now = await disk.stat(path);
 					if (now && now.dir === (part === 'dir')) continue;
-					moves.push({ node, part, to: match[0], from: path });
+					moves.push({ node, part, to: match[0], from: path, ino });
 					byIno.delete(id);
 				}
 			}
@@ -366,11 +458,14 @@ export class Pusher {
 			const found = keyed.get(key);
 			if (!found?.entry.dir || known.has(key) || own.has(key) || sentDirs.has(key)) continue;
 			if (leftBehind.has(key) || db.localReason(found.path) !== null) continue;
-			moves.push({ node: item.node, part: 'dir', to: found.path, from: item.path });
+			const { ino } = found.entry;
+			moves.push({ node: item.node, part: 'dir', to: found.path, from: item.path, ino });
 			byIno.delete(identity(found.entry));
 			sentDirs.add(key);
 			stillMissing.splice(stillMissing.indexOf(item), 1);
 		}
+		// A copy that waits for an answer is never taken for a page that comes back later.
+		for (const [id, [path]] of byIno) if (db.localReason(path) === COPY_HELD) byIno.delete(id);
 		moves.push(...(await this.#lateArrivals(byIno, keyed)));
 		const moved = new Set(moves.map((move) => move.to));
 		const movedDirs = moves.filter((move) => move.part === 'dir');
@@ -396,9 +491,9 @@ export class Pusher {
 			);
 		const deletes: ((typeof missing)[number] & { since: number })[] = [];
 		const unconfirmed: typeof missing = [];
-		const time = now();
 		if (this.#forgetKeptGone(keyed, scan, movedDirs, time)) waiting = true;
 		const missingNow = new Set(stillMissing.map((item) => item.path));
+		for (const { path } of lost) missingNow.add(path);
 		for (const path of [...this.#missingSince.keys()]) {
 			if (!missingNow.has(path)) this.#missingSince.delete(path);
 		}
@@ -416,6 +511,31 @@ export class Pusher {
 		for (const key of db.keys(DELETE_DUE)) {
 			if (!gone.has(key.slice(DELETE_DUE.length))) db.set(key, null);
 		}
+		/** Pages with a file or folder that was moved. Those are there, with what was typed in them. */
+		const movedAway = new Set(moves.map((move) => move.node.id));
+		/** Folders that only Compound can remove, and that aren't there: the highest has the rest in it. */
+		const lostFolders = [
+			...lost.map(({ path }) => path),
+			...stillMissing
+				.filter(({ node, part }) => part === 'dir' && isOwnPlace(node))
+				.map(({ path }) => path)
+		].map((path) => ({ path, key: nameKey(path) }));
+		const lostWith = (path: string) => {
+			const key = nameKey(path);
+			return lostFolders.find((lost) => key === lost.key || key.startsWith(`${lost.key}/`)) ?? null;
+		};
+		/** Since when each has been missing. All that was in one is written again in the same look. */
+		const lostSince = new Map<string, number>();
+		const removedByPerson = new Set<string>();
+		for (const { path, key } of lostFolders) {
+			const since = this.#missingSince.get(path) ?? time;
+			this.#missingSince.set(path, since);
+			lostSince.set(key, since);
+			if (!this.#confirmsDelete || this.#confirmsDelete(path)) removedByPerson.add(key);
+		}
+		this.removedFolders.clear();
+		/** Those of them that are made again in this look. */
+		const madeAgain = new Set<string>();
 		for (const item of stillMissing) {
 			if (item.node.state !== 'live') continue;
 			const deleting = db.get(DELETING + item.node.id);
@@ -427,8 +547,16 @@ export class Pusher {
 				}
 				continue;
 			}
-			if (db.get(CAME_BACK + item.node.id) !== null) {
-				this.#putBackGone(item);
+			const cameBack = db.get(CAME_BACK + item.node.id);
+			const isWritten =
+				item.part === 'file'
+					? db.node(item.node.id)?.diskHash !== REWRITE
+					: db.get(PUT_BACK + item.node.id) === null;
+			if (cameBack === WRITTEN_AGAIN && isWritten) {
+				// It was written, and the person has deleted it since.
+				db.set(CAME_BACK + item.node.id, null);
+			} else if (cameBack !== null) {
+				this.#putBackGone(item, movedAway);
 				continue;
 			}
 			const movedDir = movedDirs.find((move) => item.path.startsWith(`${move.from}/`));
@@ -449,7 +577,17 @@ export class Pusher {
 			) {
 				continue;
 			}
+			const lostFolder = lostWith(item.path);
+			const isWithLost = lostFolder !== null && removedByPerson.has(lostFolder.key);
+			/** It may be on its way to somewhere else in the folder until then. */
+			const isLostForGood =
+				isWithLost &&
+				this.#engine.caughtUp &&
+				!scan.truncated &&
+				time - (lostSince.get(lostFolder.key) ?? time) >= syncLimits.safeSaveHoldMs;
 			if (leased.has(item.node.id)) {
+				// Written again once it is no longer open.
+				if (isLostForGood) db.set(CAME_BACK + item.node.id, GONE_BEFORE);
 				waiting = true;
 				this.#engine.holding.add(item.node.id);
 				continue;
@@ -459,6 +597,7 @@ export class Pusher {
 					this.#engine.holding.add(node.id);
 			};
 			if (
+				!isWithLost &&
 				this.#confirmsDelete &&
 				!this.#confirmsDelete(item.path) &&
 				!db.get(DELETE_DUE + item.node.id)
@@ -479,13 +618,29 @@ export class Pusher {
 				}
 				continue;
 			}
+			if (isWithLost) {
+				db.set(DELETE_DUE + item.node.id, null);
+				if (!isLostForGood) {
+					hold();
+					if (this.#engine.caughtUp && !scan.truncated) waiting = true;
+				} else {
+					this.#missingSince.delete(item.path);
+					// Until it is there again, it is still to be written and not deleted.
+					this.#putBackGone(item, movedAway);
+					madeAgain.add(lostFolder.key);
+					if (isOwnPlace(item.node) && nameKey(item.path) === lostFolder.key) {
+						this.#putBackNotice(item.node.id, item.node.title, 'put-back', { reason: 'removed' });
+					}
+				}
+				continue;
+			}
 			if (
 				!this.#seen.has(nameKey(item.path)) &&
 				!db.get(DELETE_DUE + item.node.id) &&
 				!this.#confirmsDelete?.(item.path)
 			) {
 				this.#missingSince.delete(item.path);
-				this.#putBackGone(item);
+				this.#putBackGone(item, movedAway);
 				continue;
 			}
 			const since = this.#missingSince.get(item.path) ?? time;
@@ -501,6 +656,40 @@ export class Pusher {
 				db.set(DELETE_DUE + item.node.id, String(time));
 				deletes.push({ ...item, since });
 			}
+		}
+		for (const own of lost) {
+			// One that wasn't there before is made with the first page in it.
+			if (ownFolderSeen(db, own.key) === null) continue;
+			if (!removedByPerson.has(nameKey(own.path))) {
+				// The person is asked whether to put its pages back.
+				db.set(own.key, null);
+				continue;
+			}
+			this.removedFolders.add(own.path);
+			if (!this.#engine.caughtUp || scan.truncated) continue;
+			const since = lostSince.get(nameKey(own.path)) ?? time;
+			if (time - since < syncLimits.safeSaveHoldMs) {
+				waiting = true;
+				continue;
+			}
+			this.removedFolders.delete(own.path);
+			this.#missingSince.delete(own.path);
+			db.set(own.key, null);
+			if (own.above === null) await disk.ensureDir(own.path);
+			else if (!madeAgain.has(nameKey(own.path))) continue;
+			this.#tellOwnFolder(own, 'removed');
+		}
+		// Many pages that go one after another, as when a folder is taken to another disk, may not be
+		// all of it yet. What to do about them is only clear once it stops.
+		const isGoingOn =
+			stillMissing.length > this.#missingBefore &&
+			stillMissing.length > syncLimits.deleteAskLeast &&
+			this.#missingBefore > 0;
+		this.#missingBefore = stillMissing.length;
+		if (isGoingOn && deletes.length > 0) {
+			for (const item of deletes) db.set(DELETE_DUE + item.node.id, null);
+			deletes.length = 0;
+			waiting = true;
 		}
 		for (const key of this.#seen) if (!known.has(key) && !keyed.has(key)) this.#seen.delete(key);
 
@@ -547,6 +736,29 @@ export class Pusher {
 			newPaths = [];
 		}
 
+		const lone = this.#loneNotes(nodes, moves, keyed);
+		const comeLater: string[] = [];
+		for (const [path, entry] of newPaths) {
+			if (entry.dir && lone.unsettled.has(nameKey(path))) comeLater.push(path);
+		}
+		if (comeLater.length > 0) {
+			waiting = true;
+			newPaths = newPaths.filter(
+				([path]) => !comeLater.some((dir) => path === dir || path.startsWith(`${dir}/`))
+			);
+		}
+		const copies = await this.#copies.hold(newPaths, owners, lone.notes, scan, time);
+		const sendable = new Set(copies.send.map(([path]) => path));
+		const unsureNew = copies.isUnsure
+			? newPaths.filter(([path]) => !sendable.has(path) && db.localReason(path) === null)
+			: [];
+		for (const [path, entry] of unsureNew) if (entry.dir) comeLater.push(path);
+		const unsureFiles = unsureNew.filter(([, entry]) => !entry.dir).length + unsure.size;
+		const isUnsure = copies.isUnsure || unsure.size > 0;
+		if (isUnsure) waiting = true;
+		newPaths = copies.send;
+		newPaths = this.#joinNotes(newPaths, owners, lone.notes, time);
+
 		const dirMoves = moves.filter((move) => move.part === 'dir');
 		const carried = (move: (typeof moves)[number]) =>
 			dirMoves.some(
@@ -559,7 +771,7 @@ export class Pusher {
 		const sent = moves
 			.filter((move) => !carried(move))
 			.sort((a, b) => depthOf(a.to) - depthOf(b.to));
-		const coming = new Set<string>();
+		const coming = new Set(comeLater.map(nameKey));
 		for (const [path, entry] of newPaths) if (entry.dir) coming.add(nameKey(path));
 		for (const [path, entry] of fresh) {
 			if (
@@ -577,8 +789,9 @@ export class Pusher {
 			newPaths.filter(([, entry]) => !entry.dir).length +
 				changed.length +
 				changedFiles.length +
+				unsureFiles +
 				copiesHeld,
-			copiesHeld
+			copiesHeld + unsureFiles
 		);
 		const ready: ReadyMove[] = [];
 		const finished = new Set<ReadyMove>();
@@ -637,7 +850,7 @@ export class Pusher {
 			}
 		}
 		progress?.sendingNow(0);
-		if (waits.size > 0) {
+		if (waits.size > 0 || isUnsure) {
 			// What is missing may be what a new note or file here takes the place of, so nothing is
 			// deleted before the new ones are up.
 			for (const item of unconfirmed) {
@@ -647,14 +860,18 @@ export class Pusher {
 				}
 			}
 		} else {
-			await this.#delete(deletes.filter((item) => !taken.has(item.node.id)));
+			const due = deletes.filter((item) => !taken.has(item.node.id));
+			const sure = await this.#reallyGone(due);
+			if (sure.length < due.length) waiting = true;
+			await this.#delete(sure);
 			this.#askPutBack(unconfirmed.filter((item) => !taken.has(item.node.id)));
 		}
 		this.#tellPutBacks();
 		for (const workspace of db.workspaces()) await this.#engine.render(workspace.id);
+		if (this.#engine.waitsToMoveBack) waiting = true;
 		await this.sendNotices();
 		const ends = [...held].map((sends) => Math.max(0, this.#busyUntil[sends] - now()));
-		progress?.looked(ends.length > 0);
+		progress?.looked(ends.length > 0 || isUnsure);
 		return { waiting, lookedMs, againMs: ends.length > 0 ? Math.min(...ends) : null };
 	}
 
@@ -726,10 +943,15 @@ export class Pusher {
 			const from = (move.part === 'dir' ? stored.dirPath : stored.filePath) ?? move.from;
 			db.putNode({ id: node.id, ...(move.part === 'dir' ? { dirPath: to } : { filePath: to }) });
 			if (move.part === 'dir') this.#engine.pathsMoved(from, to);
+			const folder = db.workspace(node.workspace)?.folder;
+			const isOut = Boolean(folder) && !nameKey(to).startsWith(`${nameKey(folder!)}/`);
+			db.set(MOVED_OUT + node.id, isOut ? '1' : null);
 			return null;
 		}
 		if (node.kind === 'teamspace' || node.kind === 'private') {
-			this.#putBack(node, 'put-back', { reason: 'moved-back' });
+			// Noted where it is now, so the same folder is moved back and nothing in it looks new.
+			this.#nowAt(move, owners);
+			await this.#putBackMove(node, { reason: 'own-place' }, move.part);
 			return null;
 		}
 		const owner = owners.get(nameKey(dirName(to)));
@@ -749,18 +971,7 @@ export class Pusher {
 			nameKey(stem) === nameKey(node.name);
 		const renamed = !kept && (placed === null || nameKey(stem) !== nameKey(placed));
 		const title = titleFromName(stem, node.suffix) + (node.kind === 'file' ? ext : '');
-		const stored = db.node(node.id) ?? node;
-		const from = (move.part === 'dir' ? stored.dirPath : stored.filePath) ?? move.from;
-		db.putNode({ id: node.id, ...(move.part === 'dir' ? { dirPath: to } : { filePath: to }) });
-		if (move.part === 'dir') {
-			this.#engine.pathsMoved(from, to);
-			const fromKey = nameKey(from);
-			for (const [key, held] of [...owners]) {
-				if (key !== fromKey && !key.startsWith(`${fromKey}/`)) continue;
-				owners.delete(key);
-				owners.set(nameKey(to) + key.slice(fromKey.length), db.node(held.id) ?? held);
-			}
-		}
+		const from = this.#nowAt(move, owners);
 		const into = db
 			.workspaces()
 			.find(
@@ -768,14 +979,38 @@ export class Pusher {
 					workspace.folder !== null && nameKey(to).startsWith(`${nameKey(workspace.folder)}/`)
 			);
 		if (into && into.id !== node.workspace) {
-			await this.#putBackMove(node, { reason: 'other-workspace' });
+			await this.#putBackMove(node, { reason: 'other-workspace' }, move.part);
 			return null;
 		}
 		if (!owner || owner.workspace !== node.workspace) {
-			await this.#putBackMove(node, { reason: 'moved-back' });
+			await this.#putBackMove(node, { reason: 'moved-back' }, move.part);
 			return null;
 		}
 		return { move, node, owner, from, renamed: renamed && title !== node.title, title };
+	}
+
+	/** Notes where a moved folder or file is now, with everything in it. Says where it was. */
+	#nowAt(move: Move, owners: Map<string, NodeRow>): string {
+		const { db } = this.#deps;
+		const { node, to, part } = move;
+		const stored = db.node(node.id) ?? node;
+		const from = (part === 'dir' ? stored.dirPath : stored.filePath) ?? move.from;
+		db.inTransaction(() => {
+			db.putNode({
+				id: node.id,
+				...(part === 'dir' ? { dirPath: to, dirIno: move.ino } : { filePath: to })
+			});
+			if (part === 'dir') this.#engine.pathsMoved(from, to);
+		});
+		if (part === 'dir') {
+			const fromKey = nameKey(from);
+			for (const [key, held] of [...owners]) {
+				if (key !== fromKey && !key.startsWith(`${fromKey}/`)) continue;
+				owners.delete(key);
+				owners.set(nameKey(to) + key.slice(fromKey.length), db.node(held.id) ?? held);
+			}
+		}
+		return from;
 	}
 
 	async #sendMoves(ready: ReadyMove[], finished: Set<ReadyMove>): Promise<void> {
@@ -798,7 +1033,7 @@ export class Pusher {
 			if (item.renamed) {
 				const answer = await api.call('renamePage', { pageId: item.node.id, title: item.title });
 				if (answer.access === 'unavailable') throw new Trouble('renamePage', answer.retryAfterMs);
-				if (answer.access === 'refused') await this.#putBackMove(item.node, null);
+				if (answer.access === 'refused') await this.#putBackMove(item.node, null, item.move.part);
 				else db.putNode({ id: item.node.id, title: answer.value.title });
 			}
 			finished.add(item);
@@ -809,7 +1044,7 @@ export class Pusher {
 		const { db, api } = this.#deps;
 		if (group.length > 1) {
 			const answer = await api.call('syncMoves', {
-				pageIds: group.map((item) => item.node.id),
+				pageIds: [...new Set(group.map((item) => item.node.id))],
 				parentId: parent,
 				canAsk: true
 			});
@@ -835,7 +1070,8 @@ export class Pusher {
 					item.node,
 					answer.reason === 'changes-access' || answer.reason === 'needs-full'
 						? { reason: answer.reason, place: item.owner.title }
-						: { reason: 'moved-back' }
+						: { reason: 'moved-back' },
+					item.move.part
 				);
 				finished.add(item);
 			} else if (answer.value.status === 'confirm') {
@@ -851,9 +1087,10 @@ export class Pusher {
 		finished: Set<ReadyMove>
 	): Promise<void> {
 		for (const item of group) {
-			const edited = await this.#editedIn(item.node);
+			const known = this.#knownIn(item.node);
 			this.#forgetDisk(item.node);
-			this.#keepEdited(edited);
+			if (item.move.part === 'dir') this.#sameFolder(item.node);
+			this.#keepKnown(known);
 			finished.add(item);
 		}
 		const [first] = group;
@@ -876,43 +1113,40 @@ export class Pusher {
 		if (move.part === 'dir' && stored?.dirPath === move.to) this.#engine.pathsMoved(move.to, from);
 	}
 
-	async #putBackMove(node: NodeRow, why: PutBackWhy | null): Promise<void> {
-		const edited = await this.#editedIn(node);
-		this.#putBack(node, 'put-back', why ?? undefined);
-		this.#keepEdited(edited);
-	}
-
-	async #editedIn(node: NodeRow): Promise<Map<string, Pick<NodeRow, 'diskHash' | 'cloudHash'>>> {
-		const { db, disk } = this.#deps;
-		const edited = new Map<string, Pick<NodeRow, 'diskHash' | 'cloudHash'>>();
+	/** This folder, and those in it, go back as they are. No new ones are made in their place. */
+	#sameFolder(node: NodeRow): void {
+		const { db } = this.#deps;
 		for (const item of [node, ...db.below(node.id)]) {
-			const now = db.node(item.id);
-			if (!now?.filePath || now.diskHash === REWRITE) continue;
-			if (now.kind !== 'note' && now.kind !== 'file') continue;
-			const kept = { diskHash: now.diskHash, cloudHash: now.cloudHash };
-			const stat = await disk.stat(now.filePath).catch(() => null);
-			if (!stat || stat.dir) {
-				edited.set(item.id, kept);
-				continue;
-			}
-			if (
-				now.diskHash !== null &&
-				stat.ino === now.ino &&
-				stat.size === now.size &&
-				stat.mtimeMs === now.mtimeMs
-			) {
-				continue;
-			}
-			const bytes = await disk.read(now.filePath).catch(() => null);
-			if (!bytes || now.diskHash === null || hashText(bytes) !== now.diskHash) {
-				edited.set(item.id, kept);
-			}
+			if (item.dirPath) db.set(`${PUT_BACK}${item.id}`, SAME_FOLDER);
 		}
-		return edited;
 	}
 
-	#keepEdited(edited: Map<string, Pick<NodeRow, 'diskHash' | 'cloudHash'>>): void {
-		for (const [id, was] of edited) this.#deps.db.putNode({ id, ...was });
+	/** Puts back what was moved, with the edits made in it: the same folder, or the same file. */
+	async #putBackMove(node: NodeRow, why: PutBackWhy | null, part: 'file' | 'dir'): Promise<void> {
+		const known = this.#knownIn(node);
+		this.#putBack(node, 'put-back', why ?? undefined);
+		if (part === 'dir') this.#sameFolder(node);
+		this.#keepKnown(known);
+	}
+
+	/**
+	 * What each file in here was last known to hold. It is kept through a move back, so what is typed
+	 * before, during or after the move is seen as an edit and never written over.
+	 */
+	#knownIn(node: NodeRow): Map<string, Pick<NodeRow, 'diskHash' | 'cloudHash'>> {
+		const known = new Map<string, Pick<NodeRow, 'diskHash' | 'cloudHash'>>();
+		for (const { id, kind, filePath, diskHash, cloudHash } of [
+			node,
+			...this.#deps.db.below(node.id)
+		].flatMap((item) => this.#deps.db.node(item.id) ?? [])) {
+			if (!filePath || diskHash === REWRITE) continue;
+			if (kind === 'note' || kind === 'file') known.set(id, { diskHash, cloudHash });
+		}
+		return known;
+	}
+
+	#keepKnown(known: Map<string, Pick<NodeRow, 'diskHash' | 'cloudHash'>>): void {
+		for (const [id, was] of known) this.#deps.db.putNode({ id, ...was });
 	}
 
 	#keptBack(newPaths: [string, Entry][], scan: Scan, time: number): [string, Entry][] {
@@ -991,6 +1225,52 @@ export class Pusher {
 		return false;
 	}
 
+	/**
+	 * Pages with a note and no folder yet, by where that folder goes. While a note is being moved, or
+	 * is missing, it isn't clear yet whose folder one with its name is, so those places are apart.
+	 */
+	#loneNotes(
+		nodes: readonly NodeRow[],
+		moves: readonly Move[],
+		keyed: ReadonlyMap<string, { entry: Entry }>
+	): { notes: Map<string, NodeRow>; unsettled: Set<string> } {
+		const notes = new Map<string, NodeRow>();
+		const unsettled = new Set<string>();
+		const folderOf = (file: string) => nameKey(splitExtension(file).name);
+		const movedTo = new Map<string, string>();
+		for (const move of moves) if (move.part === 'file') movedTo.set(move.node.id, move.to);
+		for (const node of nodes) {
+			if (node.kind !== 'note' || node.state !== 'live') continue;
+			if (!node.filePath || node.dirPath || !canEdit(node)) continue;
+			const to = movedTo.get(node.id);
+			const isThere = keyed.get(nameKey(node.filePath))?.entry.dir === false;
+			if (to !== undefined) unsettled.add(folderOf(to)).add(folderOf(node.filePath));
+			else if (isThere) notes.set(folderOf(node.filePath), node);
+			else if (this.#engine.holding.has(node.id)) unsettled.add(folderOf(node.filePath));
+		}
+		for (const place of unsettled) notes.delete(place);
+		return { notes, unsettled };
+	}
+
+	/**
+	 * A new folder beside a page's note, with the note's name, is where that page's subpages go, so it
+	 * isn't a page of its own. Returns the other new paths.
+	 */
+	#joinNotes(
+		newPaths: [string, Entry][],
+		owners: Map<string, NodeRow>,
+		notes: ReadonlyMap<string, NodeRow>,
+		time: number
+	): [string, Entry][] {
+		return newPaths.filter(([path, entry]) => {
+			const note = entry.dir ? notes.get(nameKey(path)) : undefined;
+			if (!note || waitsHere(this.#deps.db, path, entry.ino)) return true;
+			owners.set(nameKey(path), note);
+			this.#copies.joined(note, entry, time);
+			return false;
+		});
+	}
+
 	async #create(
 		paths: [string, Entry][],
 		owners: Map<string, NodeRow>,
@@ -1028,10 +1308,26 @@ export class Pusher {
 				held.push(path);
 			} else this.#engine.progress?.staysBack();
 		};
+		/** Folders that stay here, and when that was found. */
+		const keptDirs = new Map<string, number>();
+		for (const { path, reason, at } of db.localFiles()) {
+			if (reason === 'not-uploaded') keptDirs.set(nameKey(path), at);
+		}
+		/** Whether the person was just told about a folder above. Its files may still be arriving. */
+		const toldFor = (parent: string) => {
+			const now = this.#deps.now();
+			for (let at = parent; at !== ''; at = dirName(at)) {
+				const kept =
+					db.localReason(at) === 'not-uploaded' ? (keptDirs.get(nameKey(at)) ?? now) : null;
+				if (kept !== null && now - kept < STILL_ARRIVING_MS) return true;
+			}
+			return false;
+		};
 		const made: NodeRow[] = [];
 		const madeAt = (node: NodeRow, path: string, dir: boolean) => {
 			made.push(node);
 			this.#createPaths?.set(nameKey(dir ? `${path}.md` : path), node.id);
+			this.#copies.made(node, scan.get(path), this.#deps.now());
 		};
 		this.#createPaths = null;
 		try {
@@ -1047,11 +1343,18 @@ export class Pusher {
 				const parent = dirName(path);
 				const owner = owners.get(nameKey(parent));
 				if (!owner || owner.state !== 'live') {
-					this.#keepLocal(path, 'not-uploaded');
+					this.#keepLocal(path, 'not-uploaded', null, toldFor(parent));
 					continue;
 				}
 				if (!canEdit(owner) && owner.kind !== 'private') {
 					this.#keepLocal(path, 'not-uploaded');
+					continue;
+				}
+				// Moved or deleted since the folder was read. The next look finds where it is.
+				const there = await disk.stat(path);
+				if (there?.dir !== entry.dir || there.ino !== entry.ino) {
+					lookAgain = true;
+					if (entry.dir) moving.push(path);
 					continue;
 				}
 				const sends = entry.dir || isNotePath(path) ? 'page' : 'file';
@@ -1668,6 +1971,44 @@ export class Pusher {
 		});
 	}
 
+	/**
+	 * Undoes what put a page's file over one in another place: a copy is kept, and the page it was put
+	 * over gets its own text again. Gives the ids of those pages, and of those that Compound hasn't said
+	 * it about yet.
+	 */
+	async #putBackOver(
+		changes: Change[],
+		files: ChangedFile[],
+		scan: Scan,
+		gone: readonly NodeRow[]
+	): Promise<{ over: Set<string>; unsure: Set<string> }> {
+		const { over, maybe } = await this.#copies.putOver([...changes, ...files], scan, gone);
+		await this.#putBackThese(over, changes, files);
+		// After the others, which need no connection.
+		const more = await this.#copies.shownOver(maybe);
+		await this.#putBackThese(more.over, changes, files);
+		return { over: new Set([...over, ...more.over]), unsure: more.unsure };
+	}
+
+	async #putBackThese(
+		over: ReadonlySet<string>,
+		changes: Change[],
+		files: ChangedFile[]
+	): Promise<void> {
+		const { db } = this.#deps;
+		if (over.size === 0) return;
+		const notes = changes.filter(({ node }) => over.has(node.id));
+		for (const change of notes) {
+			const mark = PUT_OVER + change.node.id;
+			if (db.get(mark) === null) db.set(mark, change.text);
+			await this.#keepAndPutBack(change.node, change);
+		}
+		for (const { node, path } of files) {
+			if (over.has(node.id)) await this.#asideAndPutBack(node, path);
+		}
+		await this.#engine.writeAgain(notes.map(({ node }) => node.id));
+	}
+
 	async #keepAndPutBack(node: NodeRow, change: Change): Promise<void> {
 		const { db, disk, now } = this.#deps;
 		const kept = await disk.keepCopy(
@@ -1675,7 +2016,10 @@ export class Pusher {
 			change.text,
 			now()
 		);
-		db.putNode({ id: node.id, diskHash: REWRITE });
+		// Compound's text goes over the file whose text was kept, and not over one saved since.
+		const stat = change.facts ? null : await disk.stat(change.path);
+		const seen = change.facts ?? (stat && !stat.dir ? facts(stat) : {});
+		db.putNode({ id: node.id, ...seen, diskHash: REWRITE });
 		db.addNotice({
 			kind: 'put-back',
 			page: node.id,
@@ -1725,7 +2069,14 @@ export class Pusher {
 			});
 			return true;
 		}
-		const aside = await this.#deps.disk.setAside(path, this.#deps.now());
+		await this.#asideAndPutBack(node, path);
+		return true;
+	}
+
+	/** Keeps a file as a copy, and Compound's is written in its place. */
+	async #asideAndPutBack(node: NodeRow, path: string): Promise<void> {
+		const { db, disk, now } = this.#deps;
+		const aside = await disk.setAside(path, now());
 		db.putNode({ id: node.id, cloudHash: null, diskHash: null, filePath: null, ino: null });
 		db.addNotice({
 			kind: 'set-aside',
@@ -1733,10 +2084,9 @@ export class Pusher {
 			parent: null,
 			name: node.title,
 			detail: JSON.stringify({ path: aside }),
-			at: this.#deps.now(),
+			at: now(),
 			key: `set-aside|${aside}`
 		});
-		return true;
 	}
 
 	#going(items: { node: NodeRow; part: 'file' | 'dir'; path: string }[]) {
@@ -1795,7 +2145,7 @@ export class Pusher {
 					this.#comingBack.delete(item.id);
 					db.set(`${PUT_BACK}${item.id}`, null);
 				}
-				found.push({ node: db.node(node.id)!, part, to, from });
+				found.push({ node: db.node(node.id)!, part, to, from, ino: match[1].ino });
 				byIno.delete(key);
 				arrived.add(page.id);
 			}
@@ -1936,6 +2286,352 @@ export class Pusher {
 		}
 	}
 
+	/**
+	 * The items that are nowhere in the folder, by name or by number, in a look taken just before they
+	 * are deleted. A folder dragged about while it is being looked at can be missed twice in a row.
+	 */
+	async #reallyGone<T extends { node: NodeRow; part: 'file' | 'dir'; path: string }>(
+		items: T[]
+	): Promise<T[]> {
+		if (items.length === 0) return items;
+		const { db, disk } = this.#deps;
+		const scan = await disk.scan();
+		if (scan.truncated) return [];
+		const paths = new Set([...scan.keys()].map((path) => nameKey(path)));
+		const numbers = new Set([...scan.values()].map(identity));
+		// A file that was put over another page's, and has been saved as that page's, is no longer here.
+		for (const { state, filePath, ino } of db.nodes()) {
+			if (state !== 'live' || !filePath || ino === null) continue;
+			if (scan.get(filePath)?.ino === ino) numbers.delete(`f${ino}`);
+		}
+		const isHere = (node: NodeRow, part: 'file' | 'dir') => {
+			const [path, ino] = part === 'dir' ? [node.dirPath, node.dirIno] : [node.filePath, node.ino];
+			if (path === null) return false;
+			if (paths.has(nameKey(path))) return true;
+			return ino !== null && numbers.has(`${part === 'dir' ? 'd' : 'f'}${ino}`);
+		};
+		return items.filter(({ node, part }) => !isHere(db.node(node.id) ?? node, part));
+	}
+
+	/**
+	 * Reads the folder. Something moved while it is read can be seen in its old place and its new one,
+	 * where it would look like a new copy, so the folder is then read again.
+	 */
+	async #scan(): Promise<Scan> {
+		const { disk } = this.#deps;
+		for (let tries = 1; ; tries++) {
+			const scan = await disk.scan();
+			const moved = await this.#movedInScan(scan);
+			if (moved.length === 0) return scan;
+			if (tries < SCAN_TRIES) continue;
+			for (const path of moved) {
+				for (const found of [...scan.keys()]) {
+					if (found === path || found.startsWith(`${path}/`)) scan.delete(found);
+				}
+			}
+			return scan;
+		}
+	}
+
+	/** Paths of what was seen twice and is no longer there. A file with two names is there twice. */
+	async #movedInScan(scan: Scan): Promise<string[]> {
+		const paths = new Map<string, string[]>();
+		for (const [path, entry] of scan) {
+			const key = identity(entry);
+			paths.set(key, [...(paths.get(key) ?? []), path]);
+		}
+		const moved: string[] = [];
+		for (const twice of paths.values()) {
+			if (twice.length < 2) continue;
+			for (const path of twice) {
+				const now = await this.#deps.disk.stat(path);
+				if (now?.ino !== scan.get(path)!.ino) moved.push(path);
+			}
+		}
+		return moved;
+	}
+
+	/**
+	 * Moves a workspace's folder, or `Shared` in it, back to its place when it was moved or renamed.
+	 * The same folder goes back, with what was changed in it. Gives what is on disk after that, where
+	 * the ones are that the disk wouldn't move, and the ones that aren't in the folder at all.
+	 */
+	async #ownFoldersBack(
+		firstScan: Scan
+	): Promise<{ scan: Scan; away: string[]; lost: OwnFolder[] }> {
+		const { db, disk } = this.#deps;
+		const engine = this.#engine;
+		const owns = ownFolders(db);
+		let scan = firstScan;
+		let found = new Whereabouts(scan);
+		// Those of a workspace the person has left are no longer kept in their place. One that is
+		// somewhere else by then is never taken for a new page.
+		for (const key of db.keys(OWN_FOLDER)) {
+			if (owns.some((own) => own.key === key)) continue;
+			const seen = ownFolderSeen(db, key);
+			const now = seen ? found.folderNumbered(seen.ino) : undefined;
+			if (now !== undefined && now !== seen!.path) db.set(`${LEFT_BEHIND}${seen!.ino}`, now);
+			db.set(key, null);
+		}
+		const first = found;
+		const away = new Map<string, string>();
+		const isHere = (own: OwnFolder) =>
+			found.folder(own.path)?.ino === ownFolderSeen(db, own.key)?.ino;
+		/** The ones that are somewhere else. `Shared` goes with its workspace's folder. */
+		const misplaced = () => {
+			const others: { own: OwnFolder; seen: OwnFolderSeen; now: string }[] = [];
+			for (const own of owns) {
+				const seen = ownFolderSeen(db, own.key);
+				if (!seen || away.has(own.key) || isHere(own)) continue;
+				const above = (other: OwnFolder) =>
+					other.above === null && other.workspace.id === own.workspace.id;
+				if (own.above && owns.some((other) => above(other) && away.has(other.key))) continue;
+				if (own.above && others.some((other) => above(other.own))) continue;
+				const now = found.folderNumbered(seen.ino);
+				if (now === undefined || !found.holdsPages(db, own, seen, now)) continue;
+				others.push({ own, seen, now });
+			}
+			return others;
+		};
+		/** Its pages stay known where they are, so nothing in it looks new. */
+		const leave = ({ own, seen, now }: { own: OwnFolder; seen: OwnFolderSeen; now: string }) => {
+			engine.pathsMoved(seen.path, now, own.workspace.id);
+			seeOwnFolder(db, own, seen.ino, now);
+			away.set(own.key, now);
+		};
+		// Each goes back once, or twice when another waits for its place. A folder that is still somewhere
+		// else after that stays there, so that a look always ends.
+		let tries = owns.length * 3;
+		for (let others = misplaced(); others.length > 0; others = misplaced()) {
+			if (tries-- <= 0) {
+				for (const other of others) leave(other);
+				break;
+			}
+			const numbers = new Set(owns.map((own) => ownFolderSeen(db, own.key)?.ino));
+			const inTheWay = ({ own }: { own: OwnFolder }) => found.folder(own.path);
+			const next =
+				others.find((other) => !inTheWay(other)) ??
+				others.find((other) => !numbers.has(inTheWay(other)!.ino));
+			if (!next) {
+				// Each waits for the place of another, so what is in the way of the first makes room.
+				const [one] = others;
+				const { path } = inTheWay(one!)!;
+				let spare = 2;
+				while (found.folder(`${path} ${spare}`)) spare++;
+				if (!(await engine.moveBack(path, `${path} ${spare}`))) leave(one!);
+			} else {
+				const { own, seen, now } = next;
+				const here = inTheWay(next);
+				if (here && !(await disk.remove(here.path))) {
+					// Something else was put in its place, which is its folder from now on. What is still in
+					// the old one goes back by itself, and the old one is never taken for a new page.
+					if (!found.holdsPages(db, own, seen, here.path)) db.set(`${LEFT_BEHIND}${seen.ino}`, now);
+					if (seen.path !== own.path) engine.pathsMoved(seen.path, own.path, own.workspace.id);
+					seeOwnFolder(db, own, here.ino);
+					continue;
+				}
+				if (await engine.moveBack(now, own.path)) {
+					if (seen.path !== own.path) engine.pathsMoved(seen.path, own.path, own.workspace.id);
+					seeOwnFolder(db, own, seen.ino);
+					// One that is where it was last seen has another name in Compound now.
+					if (first.folderNumbered(seen.ino) !== seen.path) this.#tellOwnFolder(own, 'own-place');
+				} else leave(next);
+			}
+			scan = await this.#scan();
+			found = new Whereabouts(scan);
+		}
+		const lost: OwnFolder[] = [];
+		for (const own of owns) {
+			if (away.has(own.key)) continue;
+			const here = found.folder(own.path);
+			const seen = ownFolderSeen(db, own.key);
+			if (!here) {
+				if (!scan.truncated) lost.push(own);
+				// In a folder too large to look through, nothing can tell where it went.
+				else if (seen && !(await disk.stat(own.path))) db.set(own.key, null);
+				continue;
+			}
+			// It was moved back, and the client stopped before it could note that.
+			if (seen?.ino === here.ino && seen.path !== own.path) {
+				engine.pathsMoved(seen.path, own.path, own.workspace.id);
+			}
+			seeOwnFolder(db, own, here.ino);
+		}
+		return { scan, away: [...away.values()], lost };
+	}
+
+	#tellOwnFolder(own: OwnFolder, reason: 'own-place' | 'removed'): void {
+		const { db, now } = this.#deps;
+		this.#putBacks++;
+		db.addNotice({
+			kind: 'put-back',
+			page: null,
+			parent: null,
+			name: own.name,
+			detail: JSON.stringify({
+				reason,
+				path: own.path,
+				...(own.above ? { from: own.above } : {}),
+				group: { items: 1, folders: 0, pages: 1 }
+			}),
+			at: now(),
+			key: `put-back|${own.path}|${now()}`
+		});
+	}
+
+	/** Workspaces' folders, and `Shared` in them, that the person removed and that aren't back yet. */
+	readonly removedFolders = new Set<string>();
+
+	/** How many files and folders of pages were missing at the last look. */
+	#missingBefore = 0;
+
+	/**
+	 * A teamspace's folder, Private, or a file from another of them, dropped over a page of the same
+	 * name with "Replace", goes back where it was before anything is read. Its text would be saved as
+	 * the other page's. That page is written again. So does a file from the same teamspace, when somebody
+	 * could then read it who can't open its own page. Says whether there were any.
+	 */
+	async #undoReplaced(scan: Scan): Promise<boolean> {
+		const { db } = this.#deps;
+		const keyed = new Map([...scan].map(([path, entry]) => [nameKey(path), { path, entry }]));
+		const parts = db
+			.nodes()
+			.flatMap((node) => [
+				{ node, part: 'dir' as const, path: node.dirPath, ino: node.dirIno },
+				{ node, part: 'file' as const, path: node.filePath, ino: node.ino }
+			])
+			.flatMap((item) => (item.path === null ? [] : [{ ...item, path: item.path }]))
+			.sort((a, b) => a.path.split('/').length - b.path.split('/').length);
+		const isAt = (item: (typeof parts)[number]) => {
+			const found = keyed.get(nameKey(item.path));
+			return found?.entry.ino === item.ino && found.entry.dir === (item.part === 'dir');
+		};
+		const away = new Map<string, (typeof parts)[number]>();
+		for (const item of parts) {
+			if (item.ino !== null && !isAt(item)) {
+				away.set(`${item.part === 'dir' ? 'd' : 'f'}${item.ino}`, item);
+			}
+		}
+		if (away.size === 0) return false;
+		const back: string[] = [];
+		const goBack = async (path: string, item: (typeof parts)[number], over: typeof item) => {
+			const moved = await this.#moveHome(path, item.path, (at) => {
+				const there = keyed.get(nameKey(at));
+				return there && !back.includes(there.path) ? away.get(identity(there.entry)) : undefined;
+			});
+			if (!moved) return;
+			back.push(...moved);
+			// What was there wasn't deleted by anyone, so it is written again.
+			for (const node of over.part === 'dir'
+				? [over.node, ...db.below(over.node.id)]
+				: [over.node]) {
+				if (node.state === 'live') db.set(CAME_BACK + node.id, '1');
+			}
+			const { id, title, kind } = item.node;
+			const to = over.node.parent === null ? null : db.node(over.node.parent);
+			this.#putBackNotice(
+				id,
+				title,
+				'put-back',
+				kind === 'teamspace' || kind === 'private'
+					? { reason: 'own-place' }
+					: to
+						? { reason: 'changes-access', place: to.title }
+						: { reason: 'moved-back' }
+			);
+		};
+		const nearby: { path: string; item: (typeof parts)[number]; over: (typeof parts)[number] }[] =
+			[];
+		for (const over of parts) {
+			const found = keyed.get(nameKey(over.path));
+			if (!found || found.entry.dir !== (over.part === 'dir')) continue;
+			if (back.some((path) => found.path.startsWith(`${path}/`))) continue;
+			const item = away.get(identity(found.entry));
+			if (!item || item.node.id === over.node.id) continue;
+			const { kind } = item.node;
+			const own = kind === 'teamspace' || kind === 'private';
+			if (!own && item.node.state === 'live' && over.node.state !== 'live') {
+				const isSameRoot = rootOf(db, item.node).id === rootOf(db, over.node).id;
+				if (isSameRoot || item.part === 'dir') {
+					// What was there is on its way out, so its place is free and this is a move like any other.
+					db.putNode({
+						id: over.node.id,
+						...(over.part === 'dir' ? { dirPath: null } : { filePath: null })
+					});
+					continue;
+				}
+			}
+			// A page's folder is a move like any other, which Compound asks about.
+			if (!own && item.part === 'dir') continue;
+			if (!own && rootOf(db, item.node).id === rootOf(db, over.node).id) {
+				nearby.push({ path: found.path, item, over });
+				continue;
+			}
+			await goBack(found.path, item, over);
+		}
+		// After the others, which need no connection. Until Compound has said who could read it, the file
+		// stays, and what it says isn't sent.
+		const inQuestion = nearby.filter(
+			({ item, over }) =>
+				item.node.state === 'live' &&
+				over.node.ino !== item.ino &&
+				rootOf(db, over.node).kind !== 'private'
+		);
+		const shown = await this.#copies.shownOver(
+			inQuestion.map(({ item, over }) => ({ node: over.node, pages: [item.node.id] }))
+		);
+		for (const { path, item, over } of inQuestion) {
+			if (!shown.over.has(over.node.id) || back.includes(path)) continue;
+			if (back.some((dir) => path.startsWith(`${dir}/`))) continue;
+			await goBack(path, item, over);
+		}
+		return back.length > 0;
+	}
+
+	/**
+	 * Moves something back to its place. When that has the file of another page in it, that one goes
+	 * back too, and so on, as when two pages' files were swapped. Gives the paths they were at, or null
+	 * when nothing was moved.
+	 */
+	async #moveHome(
+		path: string,
+		home: string,
+		awayAt: (path: string) => { path: string } | undefined
+	): Promise<string[] | null> {
+		const { disk } = this.#deps;
+		const steps = [{ from: path, to: home }];
+		for (let at = home; ;) {
+			const other = awayAt(at);
+			if (!other || steps.length > MOST_SWAPPED) break;
+			steps.push({ from: at, to: other.path });
+			if (nameKey(other.path) === nameKey(path)) break;
+			at = other.path;
+		}
+		const last = steps.at(-1)!;
+		const isSwapped = steps.length > 1 && nameKey(last.to) === nameKey(path);
+		// Each waits for the place of another, so one makes room, under another name in its own folder.
+		const spare = isSwapped ? await this.#spareName(last.to) : last.to;
+		if (!(await this.#engine.moveBack(last.from, spare))) return null;
+		const moved = [last.from];
+		for (const { from, to } of steps.slice(0, -1).reverse()) {
+			if (!(await this.#engine.moveBack(from, to))) break;
+			moved.push(from);
+		}
+		if (isSwapped && (await disk.stat(last.to)) === null) {
+			await this.#engine.moveBack(spare, last.to);
+		}
+		return moved.includes(path) ? moved : null;
+	}
+
+	async #spareName(path: string): Promise<string> {
+		const { disk } = this.#deps;
+		const [, name, ending] = /^(.*?)(\.[^./]+)?$/s.exec(path)!;
+		for (let number = 2; ; number++) {
+			const spare = `${name} ${number}${ending ?? ''}`;
+			if ((await disk.stat(spare)) === null) return spare;
+		}
+	}
+
 	async #delete(
 		items: { node: NodeRow; part: 'file' | 'dir'; path: string; since: number }[]
 	): Promise<void> {
@@ -1946,8 +2642,11 @@ export class Pusher {
 		const newFolders = items.some(
 			(item) => item.part === 'dir' && this.#newFolderAt >= item.since - syncLimits.safeSaveHoldMs
 		);
+		let isCopied = false;
+		for (const item of going) isCopied ||= await this.#copies.isInWaiting(item.node);
 		if (
 			newFolders ||
+			isCopied ||
 			affected > syncLimits.deleteAskOver ||
 			(affected > syncLimits.deleteAskLeast && affected / total > syncLimits.deleteAskShare)
 		) {
@@ -1964,19 +2663,29 @@ export class Pusher {
 		}
 	}
 
-	async deleteOne(node: NodeRow, file: boolean, dir: boolean): Promise<void> {
+	/** Writes pages again that were taken off the disk and aren't deleted after all. */
+	writeAgain(nodes: readonly NodeRow[]): void {
+		const { db } = this.#deps;
+		db.inTransaction(() => {
+			for (const { id } of nodes) if (db.node(id)?.state === 'live') db.set(CAME_BACK + id, '1');
+		});
+	}
+
+	/** Says whether Compound took it. What it didn't take is put back. */
+	async deleteOne(node: NodeRow, file: boolean, dir: boolean): Promise<boolean> {
 		const { db } = this.#deps;
 		if (node.kind === 'teamspace' || node.kind === 'private' || node.state !== 'live') {
 			this.#putBack(node, 'put-back');
-			return;
+			return false;
 		}
 		const fileGone = file || !node.filePath;
 		const dirGone = dir || !node.dirPath;
 		if (fileGone && !dirGone && node.kind === 'note') {
 			await this.#saveAll([{ node, path: '', text: '' }]);
 			db.putNode({ id: node.id, filePath: null });
-			return;
+			return true;
 		}
+		let isTaken = true;
 		const targets =
 			dirGone && !fileGone
 				? db.children(node.id).filter((child) => child.state === 'live')
@@ -1991,6 +2700,7 @@ export class Pusher {
 				this.#deps.log('sync_delete_refused', { page: target.id, reason: answer.reason });
 				this.#comesBack(target);
 				this.#putBack(target, 'put-back');
+				isTaken = false;
 				continue;
 			}
 			for (const below of db.below(target.id).reverse()) db.removeNode(below.id);
@@ -1999,6 +2709,7 @@ export class Pusher {
 			this.#engine.report.deleted++;
 		}
 		if (dirGone && !fileGone) db.putNode({ id: node.id, dirPath: null, folder: 0, count: 0 });
+		return isTaken;
 	}
 
 	#comesBack(node: NodeRow): void {
@@ -2080,15 +2791,26 @@ export class Pusher {
 		}
 	}
 
-	#putBackGone(item: { node: NodeRow; part: 'file' | 'dir' }): void {
-		const { db } = this.#deps;
+	/** Writes a page again that no one deleted. Until it is there, it is still to be written. */
+	#putBackGone(
+		item: { node: NodeRow; part: 'file' | 'dir' },
+		movedAway: ReadonlySet<string>
+	): void {
+		const { db, now } = this.#deps;
+		const rewrite = (node: NodeRow) => {
+			// A copy of it that turns up elsewhere is still known as one.
+			rememberText(db, node, now());
+			db.putNode({ id: node.id, diskHash: REWRITE });
+		};
+		db.set(CAME_BACK + item.node.id, WRITTEN_AGAIN);
 		if (item.part === 'file') {
-			db.putNode({ id: item.node.id, diskHash: REWRITE });
+			rewrite(item.node);
 			return;
 		}
 		db.set(`${PUT_BACK}${item.node.id}`, '1');
 		for (const below of db.below(item.node.id)) {
-			if (below.filePath) db.putNode({ id: below.id, diskHash: REWRITE });
+			if (movedAway.has(below.id)) continue;
+			if (below.filePath) rewrite(below);
 			if (below.dirPath) db.set(`${PUT_BACK}${below.id}`, '1');
 		}
 	}
@@ -2102,9 +2824,14 @@ export class Pusher {
 		}
 	}
 
-	#keepLocal(path: string, kind: 'not-uploaded' | 'kept-on-mac', page: string | null = null): void {
+	#keepLocal(
+		path: string,
+		kind: 'not-uploaded' | 'kept-on-mac',
+		page: string | null = null,
+		isTold = false
+	): void {
 		const { db, now } = this.#deps;
-		if (!db.keepLocal(path, kind, now())) return;
+		if (!db.keepLocal(path, kind, now()) || isTold) return;
 		db.addNotice({
 			kind,
 			page,

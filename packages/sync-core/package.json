@@ -23,6 +23,7 @@
 		"./live/in-process": "./src/live/in-process.ts",
 		"./live/link": "./src/live/link.ts",
 		"./live/open-page": "./src/live/open-page.ts",
+		"./live/page-lists": "./src/live/page-lists.ts",
 		"./live/sharing": "./src/live/sharing.ts"
 	},
 	"dependencies": {

@@ -7,7 +7,10 @@ import {
 	syncLimits,
 	type ChangesJson,
 	type ClientMessage,
+	type MoveYes,
 	type NoticeChoice,
+	type PluginMoved,
+	type PluginDeleted,
 	type PluginMessage,
 	type PluginPage,
 	type PluginStatus,
@@ -35,6 +38,7 @@ import { Held, nearestOf, placeMover, plainLines, textSum, type Forms } from './
 import { openLivePage, unsentKey } from './open-page.ts';
 import { SharingAnswers, type NoteHeader } from './sharing.ts';
 import type { Conn, LinkHandler, PluginLink } from './link.ts';
+import { PageLists } from './page-lists.ts';
 
 const BRIDGE = Symbol('plugin');
 
@@ -94,6 +98,8 @@ export interface BridgeDeps {
 	holdsBack?: () => boolean;
 	pokeDisk(): void;
 	answer(notice: number, choice: NoticeChoice): Promise<string | { text: string; quiet: boolean }>;
+	movePages(pages: string[], parent: string, yes: MoveYes | null): Promise<PluginMoved>;
+	deletePages(pages: string[], inside: string[]): Promise<PluginDeleted>;
 	status(): Omit<PluginStatus, 'pages'>;
 	stoppedNotice(notice: NoticeRow): string;
 	removedNotice?(notice: NoticeRow): string;
@@ -193,6 +199,8 @@ export class Bridge implements LinkHandler {
 	readonly #hellos = new Set<ReturnType<typeof setTimeout>>();
 	readonly #jobs = new Set<Promise<void>>();
 	readonly sharing: SharingAnswers;
+	readonly #lists: PageLists;
+	#learning = false;
 	readonly #openPaths = new Map<Conn, Set<string>>();
 	/** Notes a plugin opened before they had a page here, by its binding's id, with each note's path. */
 	readonly #noPageYet = new Map<Conn, Map<number, string>>();
@@ -213,6 +221,7 @@ export class Bridge implements LinkHandler {
 			now: () => this.deps.now(),
 			changed: () => this.#tellAll({ t: 'sharing-changed' })
 		});
+		this.#lists = new PageLists(deps.db, (conn, message) => this.#send(conn, message));
 	}
 
 	#tellAll(message: ClientMessage): void {
@@ -244,6 +253,7 @@ export class Bridge implements LinkHandler {
 		}
 		this.#timers.push(setInterval(() => this.#checkLeases(), pluginLimits.leaseCheckMs));
 		this.#timers.push(setInterval(() => this.#pushStatus(), pluginLimits.statusEveryMs));
+		this.#timers.push(setInterval(() => this.#lists.push(), pluginLimits.statusEveryMs));
 		this.deps.engine.openRename = (from, to) => this.renameOpen(from, to);
 		this.deps.engine.isLateSave = (id, text) => this.#isLateSave(id, text);
 		this.deps.engine.isOpen = (path) => this.#isOpen(path);
@@ -383,6 +393,7 @@ export class Bridge implements LinkHandler {
 	onClose(conn: Conn): void {
 		this.#openPaths.delete(conn);
 		this.#noPageYet.delete(conn);
+		this.#lists.hide(conn);
 		this.deps.log('plugin_disconnected', { pid: conn.pid });
 		if (!conn.welcomed || this.#stopped) return;
 		this.#seen();
@@ -446,6 +457,18 @@ export class Bridge implements LinkHandler {
 			case 'ask-sharing':
 				this.#background('ask-sharing', this.#askSharing(conn, m.reqId, m.path));
 				return;
+			case 'show-pages':
+				if (m.on) {
+					this.#lists.show(conn);
+					this.#background('page-order', this.#learnOrder());
+				} else this.#lists.hide(conn);
+				return;
+			case 'move-pages':
+				this.#background('move-pages', this.#movePages(conn, m));
+				return;
+			case 'delete-pages':
+				this.#background('delete-pages', this.#deletePages(conn, m));
+				return;
 			case 'answer':
 				this.#background('answer', this.#answer(conn, m.reqId, m.notice, m.choice));
 				return;
@@ -461,6 +484,31 @@ export class Bridge implements LinkHandler {
 				return;
 			default:
 				return;
+		}
+	}
+
+	/** What an open page's file should have in it, once all that was typed is in Compound. */
+	openText(id: string): string | null {
+		const { live, held } = this.pages.get(id) ?? {};
+		return live && held && live.unsentCount() === 0 ? held.disk : null;
+	}
+
+	/** A few levels at a time, so sending and receiving pages goes on in between. */
+	async #learnOrder(): Promise<void> {
+		if (this.#learning) return;
+		this.#learning = true;
+		try {
+			let isMore = true;
+			while (isMore && !this.#stopped && this.#lists.shown) {
+				isMore = await this.deps.work(() =>
+					this.deps.engine.learnOrder(pluginLimits.orderLevelsAtOnce)
+				);
+			}
+		} catch (error) {
+			// Those levels stay sorted by name. The next time the list opens asks again.
+			this.deps.log('page_order_not_known', { error: String(error) });
+		} finally {
+			this.#learning = false;
 		}
 	}
 
@@ -1904,7 +1952,14 @@ export class Bridge implements LinkHandler {
 	}
 
 	#askPage(conn: Conn, reqId: string, path: string): void {
-		const node = this.#nodeAt(path);
+		const key = nameKey(path);
+		// A page with pages inside it and no text of its own is only a folder.
+		const isFolderHere = (each: NodeRow) =>
+			each.kind === 'note' &&
+			each.state === 'live' &&
+			each.dirPath !== null &&
+			nameKey(each.dirPath) === key;
+		const node = this.#nodeAt(path) ?? this.deps.db.nodes().find(isFolderHere);
 		this.#send(conn, {
 			t: 'page',
 			reqId,
@@ -1933,6 +1988,32 @@ export class Bridge implements LinkHandler {
 
 	workspaceChanged(workspace: string): void {
 		this.sharing.dropWorkspace(workspace);
+	}
+
+	async #movePages(conn: Conn, m: Extract<PluginMessage, { t: 'move-pages' }>): Promise<void> {
+		let done: PluginMoved;
+		try {
+			done = await this.deps.movePages(m.pages.map(String), String(m.parent), m.yes ?? null);
+		} catch (error) {
+			this.deps.log('plugin_move_failed', { error: String(error) });
+			done = { isMoved: false, text: "Couldn't do that. Try again." };
+		}
+		this.#send(conn, { t: 'pages-moved', reqId: m.reqId, ...done });
+		this.#lastStatus = '';
+		this.#pushStatus();
+	}
+
+	async #deletePages(conn: Conn, m: Extract<PluginMessage, { t: 'delete-pages' }>): Promise<void> {
+		let done: PluginDeleted;
+		try {
+			done = await this.deps.deletePages(m.pages.map(String), (m.inside ?? []).map(String));
+		} catch (error) {
+			this.deps.log('plugin_delete_failed', { error: String(error) });
+			done = { isDeleted: false, text: "Couldn't do that. Try again." };
+		}
+		this.#send(conn, { t: 'pages-deleted', reqId: m.reqId, ...done });
+		this.#lastStatus = '';
+		this.#pushStatus();
 	}
 
 	async #answer(conn: Conn, reqId: string, notice: number, choice: NoticeChoice): Promise<void> {

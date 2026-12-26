@@ -60,4 +60,6 @@ export interface SyncFolder {
 	trash(rels: string[]): Promise<string[]>;
 	scan(most?: number): Promise<Scan>;
 	keepsNumbers?(): boolean;
+	/** The number belongs to the path, so another file put there has it too. */
+	readonly numbersArePaths?: boolean;
 }

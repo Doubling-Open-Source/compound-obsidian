@@ -162,6 +162,8 @@ export class PhoneFolder implements SyncFolder {
 		this.#writing.clear();
 	}
 
+	readonly numbersArePaths = true;
+
 	/** Phones have no inode numbers, so each path gets its own id, carried across renames. */
 	idOf(path: string, dir: boolean): number {
 		const key = `${ID}${dir ? 'd' : 'f'}:${path}`;
