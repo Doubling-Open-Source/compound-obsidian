@@ -123,6 +123,7 @@ export class PhoneSettingTab extends PluginSettingTab {
 			host.account(),
 			host.welcomeState(),
 			host.phoneState(),
+			host.lastSyncAt(),
 			host.paused()
 		]);
 	}
@@ -173,17 +174,22 @@ export class PhoneSettingTab extends PluginSettingTab {
 					setting
 						.setDesc(
 							last
-								? `${/[.?]$/.test(state) ? state : `${state}.`} Last synced ${ago(last, Date.now())}.`
+								? `${/[.?…]$/.test(state) ? state : `${state}.`} Last synced ${ago(last, Date.now())}.`
 								: state
 						)
 						.addButton((button) =>
-							button
-								.setButtonText(settingsWords.syncNow)
-								.setDisabled(host.paused())
-								.onClick(() => {
-									host.syncNow();
-									this.#redraw();
-								})
+							host.paused()
+								? button.setButtonText(settingsWords.turnOn).onClick(async () => {
+										await host.setPaused(false);
+										this.#redraw();
+									})
+								: button
+										.setButtonText(settingsWords.syncNow)
+										.setDisabled(['syncing', 'busy'].includes(host.phoneState()))
+										.onClick(() => {
+											host.syncNow();
+											this.#redraw();
+										})
 						);
 				}
 			},

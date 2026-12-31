@@ -1,7 +1,7 @@
 {
 	"id": "compound",
 	"name": "Compound",
-	"version": "1.9.1",
+	"version": "1.9.2",
 	"minAppVersion": "1.11.4",
 	"description": "Your Compound workspaces as folders and notes in a vault, with live pages, where other people are typing, and sharing. Needs a Compound account. Works on phones and tablets, and on a Mac with the Compound Mac app, not yet on Windows or Linux.",
 	"author": "Compound",

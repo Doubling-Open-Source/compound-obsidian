@@ -114,7 +114,7 @@ export class PhoneApp {
 
 	problem(): PhoneState | null {
 		const state = this.phoneState();
-		if (state !== 'synced') return state;
+		if (state !== 'synced' && state !== 'syncing') return state;
 		return this.needsWelcome() ? 'not-started' : null;
 	}
 
@@ -124,10 +124,10 @@ export class PhoneApp {
 
 	async start(): Promise<void> {
 		const loaded = await this.deps.loadData();
-		this.#data = beginStart({
-			...loaded,
-			install: loaded.install ?? crypto.randomUUID()
-		});
+		this.#data = beginStart(
+			{ ...loaded, install: loaded.install ?? crypto.randomUUID() },
+			this.deps.version
+		);
 		await this.#saveData();
 		await this.#look();
 	}
@@ -233,6 +233,9 @@ export class PhoneApp {
 					void this.#settled();
 					if (!this.#account) void this.#nameAccount();
 				},
+				changed: () => {
+					if (this.#signOuts === before && this.#sync && !this.#closed) deps.changed();
+				},
 				oldCopiesGone: () => dropOldFilter(deps.files, deps.facts().configDir)
 			},
 			{ againToday }
@@ -321,6 +324,8 @@ export class PhoneApp {
 				return;
 			case 'start': {
 				const accountSeen = this.#sync?.store.get('person') ?? undefined;
+				// Kept at once, so a phone closed before it has read much goes on by itself next time.
+				await this.#sync?.save().catch(() => undefined);
 				this.#data = { ...setPaused(this.#data, false), accountSeen };
 				await this.#saveData();
 				this.#run();
@@ -595,7 +600,7 @@ export class PhoneApp {
 		if (this.#state !== 'synced') return this.#state;
 		if (!this.signedIn()) return 'signed-out';
 		if (!this.#sync || !this.#confirmed()) return 'not-started';
-		return this.#data.paused ? 'paused' : this.#sync.state;
+		return this.#data.paused ? 'paused' : this.#sync.shownState();
 	}
 
 	shortState(): string {
@@ -694,7 +699,9 @@ export class PhoneApp {
 		this.#closed = true;
 		this.#watchCode();
 		this.#running?.abort();
-		await this.#sync?.close();
+		const closing = this.#sync?.close();
+		// Turned off or updated in the ordinary way, so nothing went wrong with this start.
+		await Promise.all([closing, this.#data.unsettledStarts ? this.#settled() : null]);
 	}
 
 	#show(state: WelcomeState): void {

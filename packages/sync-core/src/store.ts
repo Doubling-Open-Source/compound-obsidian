@@ -160,6 +160,20 @@ export const CHILD_ORDER = 'order:';
 export const topOrder = (workspace: string, part: 'teamspaces' | 'shared'): string =>
 	`${CHILD_ORDER}${part}:${workspace}`;
 
+/**
+ * A look over all of a workspace's pages that hasn't ended: when it began, and where the feed was
+ * then.
+ */
+export const WALK = 'walk:';
+
+/** A level that look has read, as `walkRead:<workspace>:<page>`. */
+export const WALK_READ = 'walkRead:';
+
+export function forgetWalk(db: Pick<SyncStore, 'set' | 'keys'>, workspace: string): void {
+	db.set(WALK + workspace, null);
+	for (const key of db.keys(`${WALK_READ}${workspace}:`)) db.set(key, null);
+}
+
 /** A live page, teamspace or Private, without its text. */
 export type TreeRow = Pick<
 	NodeRow,

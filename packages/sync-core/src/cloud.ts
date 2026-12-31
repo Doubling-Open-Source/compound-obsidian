@@ -82,6 +82,8 @@ export function fileCallOf(method: string, path: string): FileCall | null {
 	);
 }
 
+const isTimeout = (error: unknown) => (error as { name?: unknown } | null)?.name === 'TimeoutError';
+
 export class Api {
 	readonly #config: SyncConfig;
 	readonly #budget: DeviceBudget;
@@ -131,7 +133,9 @@ export class Api {
 				...(body ? { body } : {}),
 				signal: AbortSignal.timeout(clientLimits.tryTimeoutMs)
 			});
-		} catch {
+		} catch (error) {
+			// One that ran out of time may have reached Compound.
+			if (!isTimeout(error)) this.#budget.giveBack(name);
 			return { access: 'unavailable', reason: 'network' };
 		}
 		const said = response.headers.get(READS_HEADER);

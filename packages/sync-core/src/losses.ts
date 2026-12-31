@@ -25,6 +25,7 @@ import {
 	REMOVED,
 	UNSENT_IN_FILE,
 	UNSENT_TEXT,
+	forgetWalk,
 	unsentKey,
 	type NodeRow,
 	type WorkspaceRow
@@ -1158,6 +1159,7 @@ export class Losses {
 		this.#tell(workspace, true, leftPath);
 		db.set(GOING_WORKSPACE + workspace.id, null);
 		db.set(`sidebar:${workspace.id}`, null);
+		forgetWalk(db, workspace.id);
 		db.putWorkspace({ id: workspace.id, folder: null, walked: 0, cursor: null });
 		this.#deps.log('sync_workspace_removed', { workspace: workspace.id });
 	}

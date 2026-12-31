@@ -151,6 +151,8 @@ export interface PhoneHostDeps {
 	appName?: string;
 	changedToAsk?: number;
 	onSettled?: () => void;
+	/** What the screens say about syncing may have changed. */
+	changed?: () => void;
 	oldCopiesGone?: () => Promise<void>;
 }
 
@@ -237,6 +239,12 @@ export class PhoneSync {
 		};
 		this.progress = new Progress(deps.now);
 		this.engine.progress = this.progress;
+		this.engine.partDone = async () => {
+			this.#trouble.reset();
+			this.#show({ state: 'synced', syncing: true });
+			await this.save();
+			this.#settle();
+		};
 		if (deps.oldCopiesGone) {
 			const gone = deps.oldCopiesGone;
 			this.engine.onOldCopiesGone = () =>
@@ -489,7 +497,7 @@ export class PhoneSync {
 		if (answer.access === 'unavailable') {
 			this.#signedInAt = 0;
 			if (answer.reason === 'old-build') throw new StoppedForPhone('update');
-			throw new Trouble('deviceSession', answer.retryAfterMs);
+			throw Trouble.of('deviceSession', answer);
 		}
 		if (!('token' in answer.value)) {
 			this.#signedInAt = 0;
@@ -547,7 +555,7 @@ export class PhoneSync {
 		this.#lookFirst = true;
 		this.pusher.startAgain();
 		this.#trouble.reset();
-		this.#troubleOver?.();
+		this.#tryNow();
 		this.#reconnected = this.#reconnected
 			.then(() => this.cloud.reconnect())
 			.catch((error: unknown) => this.deps.log('phone_reconnect_failed', { error: String(error) }));
@@ -611,12 +619,66 @@ export class PhoneSync {
 	}
 
 	syncNow(): void {
-		this.#troubleOver?.();
+		this.#tryNow();
 		this.#poke('feed');
 		this.#poke('disk');
 	}
 
-	state: 'synced' | 'unavailable' | 'signed-out' | 'stopped' = 'synced';
+	#state: 'synced' | 'unavailable' | 'signed-out' | 'stopped' = 'synced';
+	#busy = false;
+	/**
+	 * Since a start, a return to the screen, Sync now or a part of a long look, until everything is
+	 * in step.
+	 */
+	#syncing = false;
+	#settled = false;
+
+	get state(): 'synced' | 'unavailable' | 'signed-out' | 'stopped' {
+		return this.#state;
+	}
+
+	set state(state: 'synced' | 'unavailable' | 'signed-out' | 'stopped') {
+		this.#show({ state });
+	}
+
+	/** The state in more detail, for this phone's own screens. */
+	shownState(): 'synced' | 'syncing' | 'busy' | 'unavailable' | 'signed-out' | 'stopped' {
+		if (this.#state === 'unavailable' && this.#busy) return 'busy';
+		return this.#state === 'synced' && this.#syncing ? 'syncing' : this.#state;
+	}
+
+	/** A screen that can't be drawn again never stops syncing. */
+	#tellChanged(): void {
+		try {
+			this.deps.changed?.();
+		} catch (error) {
+			this.deps.log('phone_screens_not_drawn', { error: String(error) });
+		}
+	}
+
+	#show(now: { state?: PhoneSync['state']; syncing?: boolean; busy?: boolean }): void {
+		const before = this.shownState();
+		this.#state = now.state ?? this.#state;
+		this.#syncing = now.syncing ?? this.#syncing;
+		this.#busy = now.busy ?? this.#busy;
+		if (this.shownState() !== before) this.#tellChanged();
+	}
+
+	/** Ends a wait after trouble, unless Compound asked for it, and says syncing while it tries. */
+	#tryNow(): void {
+		if (this.#running) {
+			this.#show({ syncing: true, ...(this.#troubleOver ? { state: 'synced' } : {}) });
+		}
+		this.#troubleOver?.();
+	}
+
+	/** This start did its work, or a good part of it. */
+	#settle(): void {
+		if (this.#settled) return;
+		this.#settled = true;
+		this.deps.onSettled?.();
+	}
+
 	#due = { feed: true, disk: true, held: false };
 	#lookFirst = true;
 	#wake: (() => void) | null = null;
@@ -650,9 +712,10 @@ export class PhoneSync {
 		if (this.#closed) return;
 		const { log } = this.deps;
 		let lastWhole = 0;
-		let settled = false;
+		this.#settled = false;
 		stop.addEventListener('abort', () => this.#wake?.());
 		this.#running = true;
+		this.#show({ syncing: true });
 		await this.#startBridge();
 		try {
 			while (!stop.aborted) {
@@ -718,11 +781,9 @@ export class PhoneSync {
 						await this.work(() => this.writeHeld());
 					}
 					this.#trouble.reset();
-					this.state = 'synced';
-					if (!settled) {
-						settled = true;
-						this.deps.onSettled?.();
-					}
+					const more = this.#due.feed || this.#due.disk;
+					this.#show({ state: 'synced', syncing: this.#syncing && more });
+					this.#settle();
 				} catch (error) {
 					if (error instanceof PhoneSignedOut) {
 						this.state = 'signed-out';
@@ -736,7 +797,11 @@ export class PhoneSync {
 					if (stop.aborted || error instanceof PhoneClosed) break;
 					const retry = error instanceof Trouble ? error.retryAfterMs : 0;
 					const pause = this.#trouble.next(retry) ?? syncLimits.troubleLongestWaitMs;
-					this.state = 'unavailable';
+					const busy = error instanceof Trouble && error.busy;
+					// A short wait at a limit is part of a long first sync.
+					if (!busy || pause > syncLimits.busyShownAfterMs) {
+						this.#show({ state: 'unavailable', busy });
+					}
 					log('sync_trouble', { error: String(error), waitMs: pause });
 					this.#due = { feed: true, disk: true, held: false };
 					await new Promise<void>((resolve) => {
@@ -777,6 +842,7 @@ export class PhoneSync {
 			}
 		} finally {
 			this.#running = false;
+			this.#show({ syncing: false });
 			timers.clearTimeout(this.#quiet);
 			timers.clearTimeout(this.#again);
 			this.#listeners?.close();

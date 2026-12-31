@@ -151,6 +151,15 @@ export class CallBudget<Name extends string> {
 		return true;
 	}
 
+	/** Takes back a call that never reached Compound, as when there is no connection. */
+	giveBack(name: Name): void {
+		const hour = this.#hour();
+		if (!hour.calls[name]) return;
+		hour.calls[name]!--;
+		hour.documents = Math.max(0, hour.documents - this.#costs[name].cost);
+		this.#write();
+	}
+
 	refusal(name: Name): NoAnswer {
 		this.#hour();
 		const now = this.#now();

@@ -30,6 +30,9 @@ import {
 	PUT_BACK,
 	PUT_OVER,
 	SAME_FOLDER,
+	WALK,
+	WALK_READ,
+	forgetWalk,
 	type NodeRow,
 	type NoticeRow,
 	type SyncStore,
@@ -58,6 +61,12 @@ export interface EngineDeps {
 }
 
 class WorkspaceRefused extends Error {}
+
+/** Where a workspace's feed was as a look over all its pages began. */
+interface WalkFrom {
+	cursor: number;
+	signalKey: string | null;
+}
 
 export interface PassReport {
 	walked: number;
@@ -119,6 +128,8 @@ export class Engine {
 	readonly caughtUpHere = new Set<string>();
 	onRemoved: ((notice: NoticeRow) => void) | null = null;
 	onOldCopiesGone: (() => void | Promise<void>) | null = null;
+	/** Called now and then during a long look over a workspace, once another part of it is held. */
+	partDone: (() => Promise<void>) | null = null;
 
 	constructor(deps: EngineDeps) {
 		this.deps = deps;
@@ -138,17 +149,19 @@ export class Engine {
 		input: DeviceCallInput<K>
 	): Promise<Exclude<Answer<DeviceCallOutput<K>>, { access: 'unavailable' }>> {
 		const answer = await this.deps.api.call(name, input);
-		if (answer.access === 'unavailable') throw new Trouble(name, answer.retryAfterMs);
+		if (answer.access === 'unavailable') throw Trouble.of(name, answer);
 		return answer;
 	}
 
 	readonly #listing = new Set<string>();
+	/** Levels read by looks over every page, for the parts they are saved in. */
+	#levelsRead = 0;
 
 	async refreshWorkspaces(): Promise<WorkspaceRow[]> {
 		const { db, now } = this.deps;
 		const answer = await this.deps.api.call('me', {});
 		if (answer.access !== 'allowed') this.caughtUpHere.clear();
-		if (answer.access === 'unavailable') throw new Trouble('me', answer.retryAfterMs);
+		if (answer.access === 'unavailable') throw Trouble.of('me', answer);
 		if (answer.access === 'refused') throw new Error('Signed out.');
 		const seen = new Set<string>();
 		for (const summary of answer.value.workspaces) {
@@ -235,6 +248,7 @@ export class Engine {
 		const { db } = this.deps;
 		this.deps.log('sync_workspace_back', { workspace: id });
 		db.putWorkspace({ id, walked: 0, cursor: null });
+		forgetWalk(db, id);
 		db.set(`sidebar:${id}`, null);
 		for (const prefix of [LOST_WORKSPACE, BRAKE, GOING_WORKSPACE]) db.set(prefix + id, null);
 		for (const key of db.keys(OWN_FOLDER + id)) db.set(key, null);
@@ -271,40 +285,87 @@ export class Engine {
 	async #walk(workspace: WorkspaceRow): Promise<void> {
 		const { db } = this.deps;
 		this.progress?.lookingDown(workspace.id);
-		const start = await this.must('syncChanges', { workspaceId: workspace.id });
-		if (start.access !== 'allowed') this.#refused(workspace, 'syncChanges', start.reason);
-		const feed = start.value as { cursor: number; signalKey: string | null };
+		const cutShort = this.#walkCutShort(workspace.id);
+		const feed = cutShort ?? (await this.#startWalk(workspace));
 		await this.#readTop(workspace);
-		const levels = db
+		const hasLevel = (node: NodeRow) =>
+			node.state === 'live' &&
+			(node.kind === 'teamspace' ||
+				node.kind === 'private' ||
+				node.count > 0 ||
+				node.folder ||
+				this.#hasLive(node.id));
+		const queue = db
 			.nodes(workspace.id)
-			.filter(
-				(node) =>
-					node.state === 'live' &&
-					(node.kind === 'teamspace' || node.kind === 'private' || node.count > 0 || node.folder)
-			);
-		const queue = levels.map((node) => node.id);
+			.filter(hasLevel)
+			.map((node) => node.id);
 		const listed = new Set<string>();
 		for (let at = 0; at < queue.length; at++) {
 			const id = queue[at]!;
-			if (listed.has(id)) continue;
+			if (listed.has(id) && !this.#forgotten(id)) continue;
 			listed.add(id);
-			await this.#list(workspace.id, id, db.node(id)?.childrenVersion ?? undefined);
-			for (const child of db.children(id)) {
-				if (child.state === 'live' && (child.count > 0 || child.folder)) queue.push(child.id);
-			}
+			await this.#listOnce(workspace.id, id);
+			for (const child of db.children(id)) if (hasLevel(child)) queue.push(child.id);
 		}
-		this.progress?.lastPart();
-		await this.#fetchTexts(
-			db
-				.nodes(workspace.id)
-				.filter((node) => node.kind === 'note' && node.state === 'live' && node.cloudHash === null)
-				.map((node) => node.id)
-		);
-		await this.render(workspace.id);
+		if (!cutShort) {
+			this.progress?.lastPart();
+			await this.fetchMissing(workspace.id);
+			await this.render(workspace.id);
+		}
+		forgetWalk(db, workspace.id);
 		db.putWorkspace({ id: workspace.id, cursor: feed.cursor, walked: 1, feedKey: feed.signalKey });
-		this.caughtUpHere.add(workspace.id);
 		this.report.walked++;
+		// What was read before it was cut short may have changed since, and the feed says what did.
+		if (cutShort) await this.#catchUp(db.workspace(workspace.id)!);
+		else this.caughtUpHere.add(workspace.id);
 		this.onWorkspace?.(workspace.id);
+	}
+
+	/** One that was lost and found in another place since its level was read has it read again. */
+	#forgotten(id: string): boolean {
+		return (this.deps.db.node(id)?.childrenVersion ?? null) === null;
+	}
+
+	/**
+	 * Reads a level for a look over every page, unless that look has read it, also before it was cut
+	 * short. In full, as a level that hasn't changed can still hold a note whose text has.
+	 */
+	async #listOnce(workspace: string, id: string): Promise<NodeRow[]> {
+		const { db } = this.deps;
+		const key = `${WALK_READ}${workspace}:${id}`;
+		if (this.#listing.has(id) || (db.get(key) !== null && !this.#forgotten(id))) return [];
+		const rows = await this.#list(workspace, id);
+		db.set(key, '1');
+		if (++this.#levelsRead % syncLimits.walkPartLevels === 0) await this.partDone?.();
+		return rows;
+	}
+
+	#hasLive(id: string): boolean {
+		return this.deps.db.children(id).some((child) => child.state === 'live');
+	}
+
+	async #startWalk(workspace: WorkspaceRow): Promise<WalkFrom> {
+		const { db, now } = this.deps;
+		const start = await this.must('syncChanges', { workspaceId: workspace.id });
+		if (start.access !== 'allowed') this.#refused(workspace, 'syncChanges', start.reason);
+		const { cursor, signalKey } = start.value as WalkFrom;
+		forgetWalk(db, workspace.id);
+		// The list of shared pages is read in full too, for the same reason as each level.
+		db.set(`sidebar:${workspace.id}`, null);
+		db.set(WALK + workspace.id, JSON.stringify({ at: now(), cursor, signalKey }));
+		return { cursor, signalKey };
+	}
+
+	/**
+	 * A look that was cut short. One so old that the feed may no longer reach back to where it began
+	 * is started again now, rather than once Compound says so at its end.
+	 */
+	#walkCutShort(workspace: string): WalkFrom | null {
+		const kept = this.deps.db.get(WALK + workspace);
+		if (kept === null) return null;
+		const { at, cursor, signalKey } = JSON.parse(kept) as WalkFrom & { at: number };
+		const age = Math.abs(this.deps.now() - at);
+		return age < syncLimits.walkKeptMs ? { cursor, signalKey } : null;
 	}
 
 	async #readTop(workspace: WorkspaceRow): Promise<void> {
@@ -398,9 +459,14 @@ export class Engine {
 				.filter((node) => node.state !== 'live')
 				.map((node) => node.id)
 		);
+		// A look over every page can come here for hundreds of shared pages before anything else.
+		const looking = this.deps.db.get(WALK + workspace) !== null;
 		const queue = [id];
 		for (let at = 0; at < queue.length; at++) {
-			for (const row of await this.#list(workspace, queue[at]!)) {
+			const rows = looking
+				? await this.#listOnce(workspace, queue[at]!)
+				: await this.#list(workspace, queue[at]!);
+			for (const row of rows) {
 				if (gone.has(row.id) && (row.count > 0 || row.folder)) queue.push(row.id);
 			}
 		}
@@ -446,19 +512,24 @@ export class Engine {
 			if (!level.more || level.children.length === 0) break;
 			after = level.children[level.children.length - 1]!.id;
 		}
+		// Lost while this was being asked, or before it: nothing is put under a page that is gone.
+		if (db.node(parentId)?.state !== 'live') return [];
 		const seen = new Set(rows.map((row) => row.id));
-		const left = db
-			.children(parentId)
-			.filter((node) => !seen.has(node.id) && node.state === 'live')
-			.map((node) => node.id);
 		const stored = rows.map((row) => this.#putRow(workspace, parentId, row));
-		db.putNode({ id: parentId, childrenVersion: version });
 		this.#keepOrder(CHILD_ORDER + parentId, [...seen]);
-		if (left.length) {
-			for (let at = 0; at < left.length; at += 100) {
-				await this.lookUp(workspace, left.slice(at, at + 100));
-			}
+		// Looking up what left can put others here, which then have to be looked up too.
+		for (;;) {
+			const left = db
+				.children(parentId)
+				.filter((node) => !seen.has(node.id) && node.state === 'live')
+				.map((node) => node.id)
+				.slice(0, 100);
+			if (left.length === 0) break;
+			for (const id of left) seen.add(id);
+			await this.lookUp(workspace, left);
 		}
+		// Only now, so a level cut short before this is read in full again.
+		if (db.node(parentId)?.state === 'live') db.putNode({ id: parentId, childrenVersion: version });
 		return stored;
 	}
 
@@ -496,6 +567,7 @@ export class Engine {
 	#putRow(workspace: string, parent: string | null, row: SyncNode, shared = false): NodeRow {
 		const held = this.deps.db.node(row.id);
 		if (held && held.state !== 'live') this.#clearLoss(row.id);
+		if (held && held.parent !== parent) this.#stepAside(held, parent);
 		const stale = held !== null && held.version !== row.version && row.kind === 'note';
 		if (row.file && held?.cloudHash !== `gen:${row.file.generation}`)
 			this.progress?.coming([row.id]);
@@ -517,6 +589,27 @@ export class Engine {
 			state: 'live',
 			childrenVersion: held?.childrenVersion ?? null
 		});
+	}
+
+	/**
+	 * A page can go under one that is still held below it, as when two pages trade places. Each would
+	 * then be below the other, and nothing could reach them. So the one below takes the page's old
+	 * place, and that level is read again to learn where it went.
+	 */
+	#stepAside(held: NodeRow, parent: string | null): void {
+		const { db } = this.deps;
+		const passed = new Set<string>();
+		let below: NodeRow | null = null;
+		let at = parent;
+		while (at !== null && at !== held.id && !passed.has(at)) {
+			passed.add(at);
+			below = db.node(at);
+			at = below?.parent ?? null;
+		}
+		if (at !== held.id || !below) return;
+		db.putNode({ id: below.id, parent: held.parent, shared: held.shared });
+		if (held.parent === null) db.set(`sidebar:${held.workspace}`, null);
+		else db.putNode({ id: held.parent, childrenVersion: null });
 	}
 
 	async lookUp(workspace: string, ids: string[]): Promise<void> {
@@ -549,7 +642,9 @@ export class Engine {
 		const known = state.parentId !== null && db.node(state.parentId)?.state === 'live';
 		if (state.parentId !== null && !known) return false;
 		this.#putRow(workspace, known ? state.parentId : null, state.node, !known);
-		if (state.node.count > 0 || state.node.folder) {
+		// One that is empty now is read too while pages are still held under it, as nothing else says
+		// what became of them.
+		if (state.node.count > 0 || state.node.folder || this.#hasLive(state.id)) {
 			await this.#readBack(workspace, state.id);
 		}
 		return true;
@@ -560,7 +655,8 @@ export class Engine {
 		const node = db.node(id);
 		if (!node) return;
 		this.deps.log('sync_access_lost_sign', { page: id, why });
-		for (const item of [node, ...db.below(id)]) {
+		// The page itself last: until then it is still live, and is looked up again after a stop.
+		for (const item of [node, ...db.below(id)].reverse()) {
 			db.putNode({ id: item.id, state: 'gone', childrenVersion: null });
 			if (db.get(LOST + item.id) === null && db.get(GOING + item.id) === null) {
 				const mark = { at: now(), why: item.id === id ? why : 'below' };
@@ -691,6 +787,7 @@ export class Engine {
 				signalKey: string | null;
 			};
 			if (changes.reset) {
+				forgetWalk(db, workspace.id);
 				db.putWorkspace({ id: workspace.id, walked: 0 });
 				await this.#walk({ ...workspace, cursor: changes.cursor });
 				return changed;
@@ -725,15 +822,27 @@ export class Engine {
 				await this.lookUp(workspace.id, lookups.slice(at, at + 100));
 			}
 			// Anything with pages below it that hasn't been listed yet, including a teamspace that has
-			// just appeared in the list of teamspaces: one joined, or restored after it was deleted.
-			for (const node of db.nodes(workspace.id)) {
-				const top = node.kind === 'teamspace' || node.kind === 'private';
-				if (
-					node.state === 'live' &&
-					(top || (node.kind === 'note' && (node.count > 0 || node.folder))) &&
-					node.childrenVersion === null
-				) {
-					await this.#list(workspace.id, node.id);
+			// just appeared in the list of teamspaces: one joined, or restored after it was deleted. A
+			// level can bring in others, so this goes on until none is left.
+			const tried = new Set<string>();
+			for (let from = -1; from < tried.size;) {
+				from = tried.size;
+				const nodes = db.nodes(workspace.id);
+				const above = new Set(
+					nodes.filter((node) => node.state === 'live').map((node) => node.parent)
+				);
+				for (const node of nodes) {
+					const top = node.kind === 'teamspace' || node.kind === 'private';
+					const holds = node.count > 0 || node.folder || above.has(node.id);
+					if (
+						node.state === 'live' &&
+						(top || (node.kind === 'note' && holds)) &&
+						node.childrenVersion === null &&
+						!tried.has(node.id)
+					) {
+						tried.add(node.id);
+						await this.#list(workspace.id, node.id);
+					}
 				}
 			}
 			if (!changes.more) this.progress?.lastPart();
@@ -789,6 +898,7 @@ export class Engine {
 			const again = new Set(value.more);
 			this.progress?.came(batch.filter((id) => !again.has(id)));
 			queue.push(...value.more);
+			if (at + 50 < queue.length) await this.partDone?.();
 		}
 		return changed;
 	}

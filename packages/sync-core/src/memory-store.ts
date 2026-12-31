@@ -208,8 +208,12 @@ export class MemoryStore implements SyncStore {
 	}
 
 	putNode(row: Partial<NodeRow> & Pick<NodeRow, 'id'>): NodeRow {
-		const merged = nodeOf({ ...newNode(), ...this.#nodes.get(row.id), ...row });
-		this.#change(['node', row.id, merged]);
+		const held = this.#nodes.get(row.id);
+		const merged = nodeOf({ ...newNode(), ...held, ...row });
+		// A level that is read again puts each of its pages, and most are as they were.
+		if (!held || nodeFields.some((field) => held[field] !== merged[field])) {
+			this.#change(['node', row.id, merged]);
+		}
 		return { ...merged };
 	}
 
@@ -223,8 +227,11 @@ export class MemoryStore implements SyncStore {
 	below(id: string): NodeRow[] {
 		const found: NodeRow[] = [];
 		const queue = [id];
+		const seen = new Set(queue);
 		for (let at = 0; at < queue.length && found.length < 200_000; at++) {
 			for (const child of this.children(queue[at]!)) {
+				if (seen.has(child.id)) continue;
+				seen.add(child.id);
 				found.push(child);
 				queue.push(child.id);
 			}

@@ -39,7 +39,7 @@ import { cursorField, placeOnEditor, setCursors } from './cursors.ts';
 import { formTags, hideTagsWhenReading } from './form-tags.ts';
 import type { Desktop } from './desktop.ts';
 import type { LinkOwner } from './link.ts';
-import { desktopWords, phoneStateWords } from './phone/screens.ts';
+import { desktopWords, phoneStateWords, settingsWords } from './phone/screens.ts';
 import type { PhoneParts } from './phone/start.ts';
 import { itemAt, NO_ANSWER, NOT_A_PAGE_YET, PageActs, type ActsHost } from './page-acts.ts';
 import { CompoundPages, DRAGGED, PAGE_ACTIONS, PAGES_VIEW, type PagesHost } from './page-list.ts';
@@ -1303,7 +1303,8 @@ export default class CompoundPlugin
 		const phone = this.#phone?.app;
 		if (!phone) return null;
 		const said = state === 'offline' ? 'unavailable' : state;
-		return phoneStateWords(said === 'synced' ? phone.phoneState() : said, phone.kind);
+		const now = said === 'synced' || said === 'unavailable' ? phone.phoneState() : said;
+		return phoneStateWords(now, phone.kind);
 	}
 
 	retryLabel(): string | null {
@@ -1315,7 +1316,7 @@ export default class CompoundPlugin
 		if (phone.needsWelcome()) return 'Open Compound';
 		switch (phone.phoneState()) {
 			case 'paused':
-				return 'Turn syncing back on';
+				return settingsWords.turnOn;
 			case 'unavailable':
 				return 'Try again';
 			default:

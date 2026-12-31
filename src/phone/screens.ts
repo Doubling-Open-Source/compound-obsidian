@@ -172,6 +172,8 @@ export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords
 
 export type PhoneState =
 	| 'synced'
+	| 'syncing'
+	| 'busy'
 	| 'unavailable'
 	| 'signed-out'
 	| 'not-started'
@@ -184,6 +186,10 @@ export function phoneStateWords(state: PhoneState, kind: PhoneKind): string {
 	switch (state) {
 		case 'synced':
 			return 'Synced';
+		case 'syncing':
+			return 'Syncing…';
+		case 'busy':
+			return 'Compound is busy. Syncing starts again in a few minutes.';
 		case 'unavailable':
 			return 'Can’t reach Compound right now.';
 		case 'signed-out':
@@ -205,6 +211,10 @@ export function phoneStateShort(state: PhoneState): string {
 	switch (state) {
 		case 'synced':
 			return 'Synced';
+		case 'syncing':
+			return 'Syncing…';
+		case 'busy':
+			return 'Compound is busy';
 		case 'unavailable':
 			return 'Can’t reach Compound';
 		case 'signed-out':
@@ -255,6 +265,7 @@ export const settingsWords = {
 	account: 'Account',
 	status: 'Status',
 	syncNow: 'Sync now',
+	turnOn: 'Turn syncing back on',
 	open: 'Open Compound',
 	pause: 'Pause syncing',
 	diagnostics: 'Copy diagnostics',
