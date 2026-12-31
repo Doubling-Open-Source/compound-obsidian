@@ -21,7 +21,15 @@ export type WelcomeState =
 	| { kind: 'again' };
 
 export type WelcomeAction =
-	'sign-in' | 'create' | 'open-again' | 'cancel' | 'account' | 'start' | 'sign-out' | 'again';
+	| 'sign-in'
+	| 'create'
+	| 'check'
+	| 'open-again'
+	| 'cancel'
+	| 'account'
+	| 'start'
+	| 'sign-out'
+	| 'again';
 
 export interface WelcomeButton {
 	action: WelcomeAction;
@@ -36,6 +44,8 @@ export interface WelcomeWords {
 
 const signIn = { action: 'sign-in', label: 'Sign in to Compound' } as const;
 const create = { action: 'create', label: 'Create account' } as const;
+const check = { action: 'check', label: 'Check again' } as const;
+export const tryAgain = 'That didn’t work. Try again.';
 const trouble = 'Can’t reach Compound right now. Try again in a moment.';
 
 export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords {
@@ -52,7 +62,7 @@ export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords
 			return {
 				title: 'Compound needs an empty vault',
 				lines: ['This vault already has notes, so Compound leaves it alone.', elsewhere],
-				actions: []
+				actions: [check]
 			};
 		case 'icloud':
 			return {
@@ -66,7 +76,7 @@ export function welcomeWords(state: WelcomeState, kind: PhoneKind): WelcomeWords
 			return {
 				title: 'Compound can’t sync a vault with Obsidian Sync',
 				lines: ['Create a new vault without Obsidian Sync, and turn on Compound there.'],
-				actions: []
+				actions: [check]
 			};
 		case 'mac':
 			return {
@@ -290,13 +300,11 @@ export function accountRow(state: WelcomeState, kind: PhoneKind): SettingsRow {
 		case 'expired':
 		case 'refused':
 		case 'signed-out':
-			return { desc: inOneLine(words), actions: words.actions };
 		case 'has-notes':
 		case 'icloud':
 		case 'obsidian-sync':
 		case 'mac':
-			// Signing in looks at the vault again, which may have been emptied since.
-			return { desc: inOneLine(words), actions: [signIn] };
+			return { desc: inOneLine(words), actions: words.actions };
 		default:
 			return {
 				desc: settingsWords.notSignedIn,

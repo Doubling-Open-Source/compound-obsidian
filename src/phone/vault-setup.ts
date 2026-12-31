@@ -1,4 +1,5 @@
-// Compound sets itself up only in an empty vault or its own, never in a vault with other notes.
+// Compound sets itself up only in an empty vault or its own, never in a vault with other notes. The
+// welcome note Obsidian puts in a new vault doesn't count.
 import type { PhoneFiles } from './folder.ts';
 
 /** Compound's own hidden folder in the vault, which Obsidian leaves out. */
@@ -36,6 +37,11 @@ export const neededSettings = {
 
 const OLD_FILTER = '/No longer shared\\//';
 
+/** A link in Obsidian's welcome note. The rest of the note, and its name, are in the app's language. */
+const WELCOME_LINK = '](obsidian://show-plugin?id=obsidian-importer)';
+/** The longest welcome note, in Tamil, is 578 bytes. */
+const WELCOME_NOTE_BYTES = 700;
+
 const inICloud = (path: string): boolean =>
 	/\/Mobile Documents\//.test(path) || /iCloud~md~obsidian/.test(path);
 
@@ -52,8 +58,19 @@ export async function checkVault(files: PhoneFiles, facts: VaultFacts): Promise<
 	if (plugin?.includes('"socket"')) return { kind: 'mac' };
 	const top = await files.list('');
 	const visible = (path: string) => !path.split('/').at(-1)!.startsWith('.');
-	if (top.files.some(visible) || top.folders.some(visible)) return { kind: 'has-notes' };
+	const found = top.files.filter(visible);
+	if (top.folders.some(visible) || found.length > 1) return { kind: 'has-notes' };
+	if (found[0] && !(await isWelcomeNote(files, found[0]))) return { kind: 'has-notes' };
 	return { kind: 'empty' };
+}
+
+/** Obsidian 1.16 and later start each new vault on a phone with this note. */
+async function isWelcomeNote(files: PhoneFiles, path: string): Promise<boolean> {
+	if (!path.endsWith('.md')) return false;
+	const found = await files.stat(path);
+	if (!found || found.size > WELCOME_NOTE_BYTES) return false;
+	const text = await files.read(path).catch(() => '');
+	return text.includes(WELCOME_LINK);
 }
 
 export async function readMarker(files: PhoneFiles): Promise<VaultMarker | null> {
@@ -79,8 +96,15 @@ export async function setUpVault(
 	vault = newVaultId()
 ): Promise<VaultMarker> {
 	const marker: VaultMarker = { vault, madeAt: now };
-	if (!(await files.stat(MARKER_FOLDER))) await files.mkdir(MARKER_FOLDER);
-	await files.write(MARKER, `${JSON.stringify(marker, null, '\t')}\n`);
+	const isNew = !(await files.stat(MARKER_FOLDER));
+	if (isNew) await files.mkdir(MARKER_FOLDER);
+	try {
+		await files.write(MARKER, `${JSON.stringify(marker, null, '\t')}\n`);
+	} catch (error) {
+		// The folder without its marker would make this a Mac's vault at the next check.
+		if (isNew) await files.rmdir(MARKER_FOLDER, true).catch(() => undefined);
+		throw error;
+	}
 	await keepSettings(files, configDir);
 	return marker;
 }

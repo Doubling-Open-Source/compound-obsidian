@@ -80,6 +80,7 @@ export class PhoneApp {
 	#leaving: Promise<void> | null = null;
 	#signedOut: Promise<void> = Promise.resolve();
 	#signingIn: Promise<void> | null = null;
+	#looking: Promise<void> | null = null;
 	#ready: ReadySignIn | null = null;
 	#settingUp: Promise<unknown> | null = null;
 	#ending = 0;
@@ -128,6 +129,18 @@ export class PhoneApp {
 			install: loaded.install ?? crypto.randomUUID()
 		});
 		await this.#saveData();
+		await this.#look();
+	}
+
+	/** Checks whether Compound can use this vault, and goes on from there. */
+	#look(): Promise<void> {
+		this.#looking ??= this.#lookOnce().finally(() => {
+			this.#looking = null;
+		});
+		return this.#looking;
+	}
+
+	async #lookOnce(): Promise<void> {
 		const check = await checkVault(this.deps.files, this.deps.facts());
 		if (
 			check.kind === 'has-notes' ||
@@ -138,7 +151,10 @@ export class PhoneApp {
 			this.#show({ kind: check.kind });
 			return;
 		}
-		this.#vault = check.kind === 'ours' ? check.marker.vault : null;
+		this.#welcome = { kind: 'start' };
+		const vault = check.kind === 'ours' ? check.marker.vault : null;
+		if (vault !== this.#vault) this.#signIn = null;
+		this.#vault = vault;
 		await this.#getReady(check);
 		if (this.#vault) {
 			await keepSettings(this.deps.files, this.deps.facts().configDir).catch((error: unknown) =>
@@ -287,6 +303,9 @@ export class PhoneApp {
 			case 'create':
 				await this.signIn(true);
 				return;
+			case 'check':
+				if (!this.#sync && !this.#opening && this.#linking === 0) await this.#look();
+				return;
 			case 'open-again': {
 				const address = this.#signInFlow().pendingAddress();
 				if (address) this.deps.openUrl(address);
@@ -318,9 +337,14 @@ export class PhoneApp {
 
 	/** On iPhone the browser opens only before any await, so a sign-in is made ready early. */
 	signIn(create = false): Promise<void> {
-		this.#signingIn ??= this.#startSignIn(create).finally(() => {
-			this.#signingIn = null;
-		});
+		this.#signingIn ??= this.#startSignIn(create)
+			.catch(async (error: unknown) => {
+				await this.#getReady();
+				throw error;
+			})
+			.finally(() => {
+				this.#signingIn = null;
+			});
 		return this.#signingIn;
 	}
 
@@ -387,7 +411,18 @@ export class PhoneApp {
 			this.#signIn = null;
 		}
 		const flow = this.#signInFlow();
-		const { address, shortCode } = flow.begin(ready.attempt, create);
+		let begun: { address: string; shortCode: string };
+		try {
+			begun = flow.begin(ready.attempt, create);
+		} catch (error) {
+			// The vault isn't set up yet, so the next press starts from the beginning.
+			if (ready.setUp) {
+				this.#vault = null;
+				this.#signIn = null;
+			}
+			throw error;
+		}
+		const { address, shortCode } = begun;
 		this.deps.openUrl(address);
 		this.#show({ kind: 'waiting', shortCode });
 		if (ready.setUp) {

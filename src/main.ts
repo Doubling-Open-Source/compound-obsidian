@@ -402,8 +402,11 @@ export default class CompoundPlugin
 		);
 		if (this.#phone) {
 			this.registerEvent(vault.on('create', () => this.#phone?.app.sync?.vaultChanged()));
-			this.registerDomEvent(activeDocument, 'visibilitychange', () => {
-				if (activeDocument.visibilityState === 'hidden') this.#phone?.app.hidden();
+			// When the plugin is turned on in Obsidian's settings on a phone, the active document is the
+			// settings window's, which is gone once that window closes.
+			const own = workspace.containerEl.ownerDocument;
+			this.registerDomEvent(own, 'visibilitychange', () => {
+				if (own.visibilityState === 'hidden') this.#phone?.app.hidden();
 				else this.#phone?.app.shown();
 			});
 		}

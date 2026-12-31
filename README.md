@@ -16,7 +16,7 @@ Your Compound workspaces as folders and notes in an Obsidian vault, with live pa
 - **On a Mac:** the Compound Mac app, installed and signed in. It keeps the vault in step with Compound.
 - **On an iPhone, iPad or Android phone:**
   - Obsidian 1.11.4 or later.
-  - A new, empty vault, stored on the phone. The plugin doesn't use a vault that holds other notes, is in iCloud, has Obsidian Sync turned on, or was set up by the Compound Mac app.
+  - A new vault, stored on the phone. The only note it may hold is the welcome note Obsidian puts in a new vault. The plugin doesn't use a vault that holds other notes, is in iCloud, has Obsidian Sync turned on, or was set up by the Compound Mac app.
 
 ## What it connects to
 

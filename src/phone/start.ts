@@ -1,4 +1,4 @@
-import { apiVersion, Platform, type App, type MobileAdapter, type Plugin } from 'obsidian';
+import { apiVersion, Notice, Platform, type App, type MobileAdapter, type Plugin } from 'obsidian';
 import { clientLimits, type PhoneKind } from '@compound/client-contract';
 import { Api, deviceBudget } from '@compound/sync-core/cloud';
 import type { SyncConfig } from '@compound/sync-core/config';
@@ -8,7 +8,7 @@ import { MovePopups } from './move-popup.ts';
 import { phoneAnswerWords } from './notices.ts';
 import { PhoneApp, type PhoneData } from './phone-app.ts';
 import { requestFetch } from './request.ts';
-import { deviceWords } from './screens.ts';
+import { deviceWords, tryAgain, welcomeWords, type WelcomeAction } from './screens.ts';
 import { PhoneSettingTab } from './settings.ts';
 import { WELCOME_VIEW, WelcomeView } from './welcome.ts';
 
@@ -128,7 +128,24 @@ export async function startPhone(host: PhoneHost, config: SyncConfig): Promise<P
 			host.changed();
 		}
 	});
-	plugin.registerView(WELCOME_VIEW, (leaf) => new WelcomeView(leaf, phone));
+	const welcome = () => welcomeWords(phone.welcomeState(), phone.kind);
+	/** Shows a message when a button's action fails, or Check again finds the vault still can't be used. */
+	const act = async (action: WelcomeAction) => {
+		try {
+			await phone.act(action);
+		} catch (error) {
+			console.error('compound: phone_button_failed', { action, error: String(error) });
+			new Notice(tryAgain);
+			return;
+		}
+		const { title, actions } = welcome();
+		if (action === 'check' && actions.some((next) => next.action === 'check')) new Notice(title);
+	};
+	plugin.registerView(
+		WELCOME_VIEW,
+		(leaf) =>
+			new WelcomeView(leaf, { kind: phone.kind, welcomeState: () => phone.welcomeState(), act })
+	);
 	settings = new PhoneSettingTab(app, plugin, {
 		kind: phone.kind,
 		signedIn: () => phone.signedIn(),
@@ -141,7 +158,7 @@ export async function startPhone(host: PhoneHost, config: SyncConfig): Promise<P
 		diagnostics: () => phone.diagnostics(),
 		unsent: () => phone.unsent(),
 		welcomeState: () => phone.welcomeState(),
-		act: (action) => phone.act(action).then(showWelcome),
+		act: (action) => act(action).then(showWelcome),
 		signOut: () => phone.signOut()
 	});
 	plugin.addSettingTab(settings);
