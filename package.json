@@ -1,6 +1,6 @@
 {
 	"name": "compound-obsidian",
-	"version": "1.9.2",
+	"version": "1.9.3",
 	"private": true,
 	"description": "The Compound plugin for Obsidian.",
 	"license": "GPL-3.0-only",

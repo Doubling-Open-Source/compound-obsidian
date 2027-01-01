@@ -1,64 +1,168 @@
 /* The Compound panel and other people's carets. They follow Obsidian's own look and theme. */
 
 .compound-panel {
-	padding: var(--size-4-3) var(--size-4-3);
+	padding: var(--size-4-3);
 	font-size: var(--font-ui-small);
 }
-.compound-panel-head {
-	display: flex;
-	align-items: flex-start;
-	gap: var(--size-4-2);
-	color: var(--text-normal);
-	font-weight: var(--font-medium);
-}
-.compound-panel-icon {
-	display: flex;
-	color: var(--text-muted);
-	padding-top: 1px;
-}
-.compound-panel-icon svg {
-	width: var(--icon-s);
-	height: var(--icon-s);
-}
-.compound-panel-when {
-	margin: var(--size-4-1) 0 0 calc(var(--icon-s) + var(--size-4-2));
-	color: var(--text-muted);
-}
 .compound-panel-retry {
-	margin-top: var(--size-4-3);
+	margin-top: var(--size-4-2);
 }
 .compound-panel-section {
 	margin: var(--size-4-5) 0 var(--size-4-2);
 	color: var(--text-muted);
-	font-size: var(--font-ui-smaller);
+	font-size: 11px;
 	font-weight: var(--font-semibold);
+	line-height: 14px;
+	letter-spacing: 0.06em;
 	text-transform: uppercase;
-	letter-spacing: 0.04em;
-}
-.compound-panel-page,
-.compound-panel-notice {
-	padding: var(--size-4-2) 0;
-	border-bottom: 1px solid var(--background-modifier-border);
-}
-.compound-panel-name {
-	color: var(--text-normal);
-	font-weight: var(--font-medium);
-}
-.compound-panel-detail,
-.compound-panel-empty {
-	color: var(--text-muted);
 }
 .compound-panel-empty {
 	margin-top: var(--size-4-5);
+	color: var(--text-muted);
+}
+
+/* A name with an icon before it and a grey line under it, as on the website. */
+.compound-tile {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	width: 20px;
+	height: 20px;
+	border-radius: var(--radius-s);
+	background: var(--background-modifier-hover);
+	color: var(--text-muted);
+}
+.compound-tile svg {
+	width: 12px;
+	height: 12px;
+}
+.compound-row {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--size-4-2);
+	padding: var(--size-2-2) 0;
+}
+.compound-row-words {
+	flex: 1;
+	min-width: 0;
+	line-height: 18px;
+	overflow-wrap: anywhere;
+}
+/* What is in it goes at the right, and on a line of its own when there is no room. */
+.compound-row-first {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	column-gap: var(--size-4-2);
+}
+.compound-row-name {
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
+}
+.compound-row-about,
+.compound-row.is-rest .compound-row-name {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-normal);
+	line-height: 16px;
+}
+/* In line with the names above it, which have an icon before them. */
+.compound-row.is-rest {
+	padding-left: calc(20px + var(--size-4-2));
+}
+
+/* What a question is about, a row each. */
+.compound-list {
+	margin: var(--size-4-2) 0 0;
+	padding: var(--size-2-2) 0 0;
+	border-top: 1px solid var(--background-modifier-border);
+	list-style: none;
+}
+button.compound-list-more {
+	height: auto;
+	margin: var(--size-2-1) 0 0 calc(20px + var(--size-4-2));
+	padding: var(--size-2-2) 0;
+	background: none;
+	box-shadow: none;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-medium);
+}
+
+.compound-panel-notice {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--size-4-2);
+	padding: var(--size-2-2) 0;
+}
+.compound-panel-notice.is-question {
+	margin-bottom: var(--size-4-2);
+	padding: var(--size-4-3);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-primary);
+}
+.compound-panel-notice.is-question > .compound-row-words > .compound-panel-text {
+	font-weight: var(--font-medium);
 }
 .compound-panel-text {
 	color: var(--text-normal);
-	line-height: var(--line-height-tight);
+}
+.compound-panel-under {
+	margin-top: var(--size-2-2);
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	line-height: 16px;
+}
+/* A long name takes more lines. On a phone, Obsidian would cut it off after the first. */
+.modal .modal-title.compound-popup-title {
+	overflow-wrap: anywhere;
+	white-space: normal;
+}
+.compound-popup-text {
+	margin: 0 0 var(--size-4-2);
+	overflow-wrap: anywhere;
 }
 .compound-panel-buttons {
 	display: flex;
+	flex-wrap: wrap;
 	gap: var(--size-4-2);
-	margin-top: var(--size-4-2);
+	margin-top: var(--size-4-3);
+}
+button.compound-danger {
+	background: rgba(var(--color-red-rgb), 0.12);
+	box-shadow: none;
+	/* Red alone is too close to the red behind it to read easily. */
+	color: color-mix(in srgb, var(--color-red) 70%, var(--text-normal));
+	font-weight: var(--font-medium);
+}
+@media (hover: hover) {
+	button.compound-danger:hover {
+		background: rgba(var(--color-red-rgb), 0.2);
+		box-shadow: none;
+	}
+	button.compound-list-more:hover {
+		background: none;
+		box-shadow: none;
+		color: var(--text-normal);
+	}
+}
+/* Obsidian shows where the keyboard is with a shadow, which these buttons don't have otherwise. */
+button.compound-danger:focus-visible,
+button.compound-list-more:focus-visible {
+	box-shadow: 0 0 0 3px var(--background-modifier-border-focus);
+}
+.compound-panel-buttons button:disabled {
+	cursor: default;
+	opacity: 0.5;
+}
+.is-phone .compound-panel-buttons button {
+	flex: 1;
+}
+.is-phone button.compound-list-more {
+	min-height: 44px;
 }
 .compound-status {
 	color: var(--text-muted);

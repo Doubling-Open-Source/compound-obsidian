@@ -21,7 +21,6 @@ import {
 	CAME_BACK,
 	COPY_HELD,
 	DELETE_SENT,
-	DELETING,
 	FROM_BEFORE,
 	LEFT_BEHIND,
 	MOVED_OUT,
@@ -57,7 +56,8 @@ import {
 	type WaitingCreate
 } from './create-key.ts';
 import { utf8Length } from './bytes.ts';
-import { groupFrom, groupOf, pagesOf, type MovedBack } from './lines.ts';
+import { agreedPages, seenOf, type NotDeleted } from './deletes.ts';
+import { folderFor, groupFrom, groupOf, pagesOf, type MovedBack } from './lines.ts';
 
 type Entry = FileFacts & { dir: boolean };
 
@@ -110,13 +110,24 @@ interface ReadyMove {
 	title: string;
 }
 
-interface DeleteAsk {
-	pages: { id: string; file: boolean; dir: boolean }[];
+export interface DeleteAsk {
+	/** `hasFile` says whether the page had a file of its own. */
+	pages: { id: string; file: boolean; dir: boolean; hasFile?: boolean }[];
 	count: number;
 	was?: Record<string, [number | null, number | null, number | null, string | null]>;
+	/** Kept here for when the pages are gone. */
+	workspace?: string;
 }
 
-type PutBackWhy = MovedBack;
+type PutBackWhy = MovedBack | { reason: Exclude<NotDeleted, 'stuck'> };
+
+/** What Compound's answer to a delete means. It says "no-access" for a page already gone, too. */
+const whyNotDeleted = (reason: string) =>
+	reason === 'changed-since'
+		? 'changed'
+		: reason === 'needs-edit' || reason === 'needs-edit-above'
+			? 'not-allowed'
+			: 'failed';
 
 /** How many files in each other's places are followed to put them all back. */
 const MOST_SWAPPED = 50;
@@ -131,8 +142,11 @@ const INBOX_DONE = 'inboxDone:';
 /** A missing file or folder whose delete is to be sent, kept through a restart. */
 const DELETE_DUE = 'deleteDue:';
 
-/** A new note or folder goes up as a page; a new file, or a file's new copy, as a file. */
-type Sends = 'page' | 'file';
+/**
+ * The kinds of change that each wait on their own while Compound is busy. A new note or folder goes
+ * up as a page; a new file, or a file's new copy, as a file.
+ */
+type Sends = 'page' | 'file' | 'delete';
 
 export interface Pushed {
 	/** A file is held for a moment, so the folder is looked at again soon. */
@@ -159,8 +173,8 @@ export class Pusher {
 	readonly #backs = new Map<string, PutBacks>();
 	#grouping = 0;
 	#newFolderAt = Number.NEGATIVE_INFINITY;
-	/** Until when new notes and folders, and new or changed files, wait because Compound is busy. */
-	readonly #busyUntil: Record<Sends, number> = { page: 0, file: 0 };
+	/** Until when each waits because Compound is busy. */
+	readonly #busyUntil: Record<Sends, number> = { page: 0, file: 0, delete: 0 };
 
 	/** On phones, a missing file counts as deleted only if Obsidian reported it; others are put back. */
 	readonly #confirmsDelete: ((path: string) => boolean) | null;
@@ -198,6 +212,7 @@ export class Pusher {
 			engine.holding.add(id);
 			for (const node of db.below(id)) engine.holding.add(node.id);
 		}
+		for (const id of agreedPages(db)) engine.holding.add(id);
 	}
 
 	get #deps() {
@@ -498,6 +513,8 @@ export class Pusher {
 			if (!missingNow.has(path)) this.#missingSince.delete(path);
 		}
 		this.#engine.holding.clear();
+		const agreed = agreedPages(db);
+		for (const id of agreed) this.#engine.holding.add(id);
 		for (const [key] of db.entries(CAME_BACK)) {
 			const node = db.node(key.slice(CAME_BACK.length));
 			const there = (path: string | null) => path === null || keyed.has(nameKey(path));
@@ -538,13 +555,8 @@ export class Pusher {
 		const madeAgain = new Set<string>();
 		for (const item of stillMissing) {
 			if (item.node.state !== 'live') continue;
-			const deleting = db.get(DELETING + item.node.id);
-			if (deleting !== null && time - Number(deleting) < syncLimits.deletingHoldMs) {
+			if (agreed.has(item.node.id)) {
 				this.#missingSince.delete(item.path);
-				waiting = true;
-				for (const node of [item.node, ...db.below(item.node.id)]) {
-					this.#engine.holding.add(node.id);
-				}
 				continue;
 			}
 			const cameBack = db.get(CAME_BACK + item.node.id);
@@ -863,7 +875,7 @@ export class Pusher {
 			const due = deletes.filter((item) => !taken.has(item.node.id));
 			const sure = await this.#reallyGone(due);
 			if (sure.length < due.length) waiting = true;
-			await this.#delete(sure);
+			if (!(await this.#delete(sure))) held.add('delete');
 			this.#askPutBack(unconfirmed.filter((item) => !taken.has(item.node.id)));
 		}
 		this.#tellPutBacks();
@@ -871,12 +883,17 @@ export class Pusher {
 		if (this.#engine.waitsToMoveBack) waiting = true;
 		await this.sendNotices();
 		const ends = [...held].map((sends) => Math.max(0, this.#busyUntil[sends] - now()));
-		progress?.looked(ends.length > 0 || isUnsure);
+		progress?.looked(held.has('page') || held.has('file') || isUnsure);
 		return { waiting, lookedMs, againMs: ends.length > 0 ? Math.min(...ends) : null };
 	}
 
 	#isBusy(sends: Sends): boolean {
 		return this.#deps.now() < this.#busyUntil[sends];
+	}
+
+	/** How long until Compound can take another delete: 0 for now. */
+	deleteWaitMs(): number {
+		return Math.max(0, this.#busyUntil.delete - this.#deps.now());
 	}
 
 	/**
@@ -887,8 +904,10 @@ export class Pusher {
 		sends: Sends,
 		answer: { access: string; reason?: string; retryAfterMs?: number } | undefined
 	): boolean {
-		if (answer?.access !== 'unavailable' || answer.reason !== 'busy') return false;
-		if (answer.retryAfterMs === undefined) return false;
+		if (answer?.access !== 'unavailable' || answer.retryAfterMs === undefined) return false;
+		// Past the app's own count of deletes in the hour, only the deletes wait.
+		const isOwnCount = sends === 'delete' && answer.reason === 'budget-hour';
+		if (answer.reason !== 'busy' && !isOwnCount) return false;
 		const { now, log } = this.#deps;
 		this.#busyUntil[sends] = now() + answer.retryAfterMs;
 		log('sync_new_waits', { sends, waitMs: answer.retryAfterMs });
@@ -911,7 +930,7 @@ export class Pusher {
 				parent: place,
 				name: first!.node.title,
 				detail: JSON.stringify({
-					place: first!.owner.title,
+					place: this.#placeName(place) ?? first!.owner.title,
 					group: groupFrom(
 						db,
 						ids.map((id) => db.node(id) ?? first!.node)
@@ -1069,7 +1088,7 @@ export class Pusher {
 				await this.#putBackMove(
 					item.node,
 					answer.reason === 'changes-access' || answer.reason === 'needs-full'
-						? { reason: answer.reason, place: item.owner.title }
+						? { reason: answer.reason, place: this.#placeName(parent) ?? item.owner.title }
 						: { reason: 'moved-back' },
 					item.move.part
 				);
@@ -2149,7 +2168,7 @@ export class Pusher {
 				byIno.delete(key);
 				arrived.add(page.id);
 			}
-			if (arrived.size > 0) this.#splitDeleteAsk(notice, ask, arrived);
+			if (arrived.size > 0) this.askAboutTheRest(notice, (page) => !arrived.has(page));
 		}
 		return found;
 	}
@@ -2220,11 +2239,13 @@ export class Pusher {
 		return true;
 	}
 
-	#splitDeleteAsk(notice: NoticeRow, ask: DeleteAsk, arrived: Set<string>): void {
+	/** Closes a question about deletes, and asks a new one about those of its pages still to be asked about. */
+	askAboutTheRest(notice: NoticeRow, isStillAsked: (page: string) => boolean): void {
 		const { db } = this.#deps;
+		const ask = JSON.parse(notice.detail ?? '{}') as DeleteAsk;
 		db.markNotice(notice.id, { open: 0 });
 		this.answered(notice);
-		const pages = ask.pages.filter((page) => !arrived.has(page.id));
+		const pages = (ask.pages ?? []).filter((page) => isStillAsked(page.id));
 		if (pages.length === 0) return;
 		const count = pages.reduce(
 			(sum, page) =>
@@ -2260,9 +2281,15 @@ export class Pusher {
 			}
 		}
 		const ask: DeleteAsk = {
-			pages: going.map((item) => ({ id: item.node.id, file: item.file, dir: item.dir })),
+			pages: going.map(({ node, file, dir }) => ({
+				id: node.id,
+				file,
+				dir,
+				hasFile: node.filePath !== null
+			})),
 			count: affected,
-			was
+			was,
+			workspace: going[0]?.node.workspace
 		};
 		db.addNotice({
 			kind: 'delete-ask',
@@ -2536,7 +2563,7 @@ export class Pusher {
 				kind === 'teamspace' || kind === 'private'
 					? { reason: 'own-place' }
 					: to
-						? { reason: 'changes-access', place: to.title }
+						? { reason: 'changes-access', place: this.#placeName(to.id) ?? to.title }
 						: { reason: 'moved-back' }
 			);
 		};
@@ -2632,11 +2659,12 @@ export class Pusher {
 		}
 	}
 
+	/** False when some wait because Compound is busy. The next look sends those. */
 	async #delete(
 		items: { node: NodeRow; part: 'file' | 'dir'; path: string; since: number }[]
-	): Promise<void> {
+	): Promise<boolean> {
 		const { db } = this.#deps;
-		if (items.length === 0) return;
+		if (items.length === 0) return true;
 		const { going, affected } = this.#going(items);
 		const total = Math.max(1, db.countNodes());
 		const newFolders = items.some(
@@ -2651,16 +2679,17 @@ export class Pusher {
 			(affected > syncLimits.deleteAskLeast && affected / total > syncLimits.deleteAskShare)
 		) {
 			this.#askDelete(going, affected);
-			return;
+			return true;
 		}
 		for (const item of going) {
 			const held = [item.node, ...db.below(item.node.id)].map((node) => node.id);
-			await this.deleteOne(item.node, item.file, item.dir);
+			if ((await this.deleteOne(item.node, item.file, item.dir)) === 'waits') return false;
 			for (const id of held) {
 				this.#engine.holding.delete(id);
 				db.set(DELETE_DUE + id, null);
 			}
 		}
+		return true;
 	}
 
 	/** Writes pages again that were taken off the disk and aren't deleted after all. */
@@ -2671,36 +2700,60 @@ export class Pusher {
 		});
 	}
 
-	/** Says whether Compound took it. What it didn't take is put back. */
-	async deleteOne(node: NodeRow, file: boolean, dir: boolean): Promise<boolean> {
+	/**
+	 * What Compound refuses is put back, and what it is too busy for is sent again later. `agreed` is
+	 * what the person said yes to, so a page that has come into the folder since isn't deleted with it.
+	 */
+	async deleteOne(
+		node: NodeRow,
+		file: boolean,
+		dir: boolean,
+		agreed?: Record<string, string>
+	): Promise<'deleted' | 'waits' | NotDeleted> {
 		const { db } = this.#deps;
 		if (node.kind === 'teamspace' || node.kind === 'private' || node.state !== 'live') {
 			this.#putBack(node, 'put-back');
-			return false;
+			return 'failed';
 		}
 		const fileGone = file || !node.filePath;
 		const dirGone = dir || !node.dirPath;
 		if (fileGone && !dirGone && node.kind === 'note') {
 			await this.#saveAll([{ node, path: '', text: '' }]);
 			db.putNode({ id: node.id, filePath: null });
-			return true;
+			return 'deleted';
 		}
-		let isTaken = true;
+		let said: 'deleted' | NotDeleted = 'deleted';
 		const targets =
 			dirGone && !fileGone
 				? db.children(node.id).filter((child) => child.state === 'live')
 				: [node];
 		for (const target of targets) {
-			const seen: Record<string, string> = {};
-			for (const item of [target, ...db.below(target.id)]) seen[item.id] = seenOf(item);
+			if (this.#isBusy('delete')) return 'waits';
+			const going = [target, ...db.below(target.id)];
+			const seen = agreed ?? Object.fromEntries(going.map((item) => [item.id, seenOf(item)]));
+			const wasSent = db.get(DELETE_SENT + target.id) !== null;
 			db.set(DELETE_SENT + target.id, String(this.#deps.now()));
+			if (!wasSent) await this.#saveRecords?.();
 			const answer = await this.#deps.api.call('syncDelete', { pageId: target.id, seen });
-			if (answer.access === 'unavailable') throw new Trouble('syncDelete', answer.retryAfterMs);
-			if (answer.access === 'refused') {
+			if (this.#holdsBusy('delete', answer)) {
+				if (!wasSent) db.set(DELETE_SENT + target.id, null);
+				return 'waits';
+			}
+			if (answer.access === 'unavailable') throw Trouble.of('syncDelete', answer);
+			// Another program on this device may have deleted it in the same moment.
+			if (answer.access === 'refused' && !db.node(target.id)) {
+				db.set(DELETE_SENT + target.id, null);
+				continue;
+			}
+			// An earlier try went through when its answer was lost and the page is gone now.
+			const isGone = answer.access === 'refused' && answer.reason === 'no-access' && wasSent;
+			if (answer.access === 'refused' && !isGone) {
 				this.#deps.log('sync_delete_refused', { page: target.id, reason: answer.reason });
 				this.#comesBack(target);
-				this.#putBack(target, 'put-back');
-				isTaken = false;
+				db.set(DELETE_SENT + target.id, null);
+				const reason = whyNotDeleted(answer.reason);
+				this.#putBack(target, 'put-back', { reason });
+				said = reason;
 				continue;
 			}
 			for (const below of db.below(target.id).reverse()) db.removeNode(below.id);
@@ -2709,7 +2762,7 @@ export class Pusher {
 			this.#engine.report.deleted++;
 		}
 		if (dirGone && !fileGone) db.putNode({ id: node.id, dirPath: null, folder: 0, count: 0 });
-		return isTaken;
+		return said;
 	}
 
 	#comesBack(node: NodeRow): void {
@@ -2723,11 +2776,17 @@ export class Pusher {
 		this.#putBackNotice(node.id, node.title, kind, why);
 	}
 
+	/** A page by its folder on this device, as the lines in the panel name it. */
+	#placeName(id: string): string | null {
+		const node = this.#deps.db.node(id);
+		return node && folderFor(node);
+	}
+
 	#putBackNotice(page: string, title: string, kind: 'put-back', why?: PutBackWhy): void {
 		const { db } = this.#deps;
 		this.#putBacks++;
 		const node = db.node(page);
-		const from = why && node?.parent ? (db.node(node.parent)?.title ?? null) : null;
+		const from = why && node?.parent ? this.#placeName(node.parent) : null;
 		const key = JSON.stringify([kind, why ?? null, from]);
 		const held = this.#backs.get(key) ?? { why: why ?? null, from, pages: [] };
 		if (!held.pages.some((each) => each.id === page)) held.pages.push({ id: page, title });
@@ -2914,8 +2973,10 @@ export class Pusher {
 		const { db } = this.#deps;
 		if (!notice.sent || (notice.kind !== 'move-ask' && notice.kind !== 'delete-ask')) return null;
 		const pageId = pagesOf(notice)[0];
-		const workspaceId = pageId ? db.node(pageId)?.workspace : undefined;
-		if (!pageId || !workspaceId) return null;
+		if (!pageId) return null;
+		const { workspace } = JSON.parse(notice.detail ?? '{}') as Partial<DeleteAsk>;
+		const workspaceId = db.node(pageId)?.workspace ?? workspace;
+		if (!workspaceId) return null;
 		return JSON.stringify({ kind: notice.kind, workspaceId, pageId });
 	}
 
@@ -2923,11 +2984,6 @@ export class Pusher {
 		if (done) this.#deps.db.set(`${INBOX_DONE}${notice.id}`, done);
 	}
 }
-
-const seenOf = (node: NodeRow): string =>
-	node.kind === 'file'
-		? (node.cloudHash ?? `gen:${node.fileGen ?? 0}`)
-		: (node.cloudHash ?? textHash(''));
 
 interface Uploaded {
 	pageId: string;

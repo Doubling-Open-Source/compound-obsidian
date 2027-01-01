@@ -5,6 +5,7 @@ import type { CopyPlace } from '@compound/client-contract';
 import { baseName, dirName, nameKey } from '@compound/text/safe-paths';
 import { waitingCreates, type WaitingCreate } from './create-key.ts';
 import { hashText, REWRITE, type FileFacts, type Scan } from './disk.ts';
+import { folderFor, folderOf, type Copied } from './lines.ts';
 import type { ShownFrom } from './shown.ts';
 import {
 	COPY,
@@ -58,6 +59,7 @@ interface Asked {
 	tops: string[];
 	from: string[];
 	place: string;
+	copied: Copied[];
 	group: { items: number; folders: number; pages: number };
 }
 
@@ -853,9 +855,23 @@ export class Copies {
 					return entry ? [identity(entry)] : [];
 				}),
 				from: from
-					.map((id) => db.node(id)?.title ?? copies.find((copy) => copy.names?.[id])?.names?.[id])
+					.map((id) => folderOf(db, id) ?? copies.find((copy) => copy.names?.[id])?.names?.[id])
 					.filter((name) => name !== undefined),
 				place: place.title,
+				copied: paths.map((path) => {
+					const within = (inside.get(path) ?? []).filter((below) => below.startsWith(`${path}/`));
+					const dirs = within.filter(isFolder);
+					const notes = new Set(
+						within.filter((below) => /\.md$/i.test(below) && !isFolder(below)).map(nameKey)
+					);
+					return {
+						path,
+						dir: isFolder(path),
+						pages: notes.size,
+						files: within.length - dirs.length - notes.size,
+						folders: dirs.filter((below) => !notes.has(nameKey(`${below}.md`))).length
+					};
+				}),
 				group: {
 					items: paths.length,
 					folders: paths.filter(isFolder).length,
@@ -1116,7 +1132,7 @@ function leftNames(db: SyncStore): Map<string, string> {
 function named(db: SyncStore, copy: Copy, left: ReadonlyMap<string, string>): Copy {
 	const names = { ...copy.names };
 	for (const id of copy.from) {
-		const name = db.node(id)?.title || names[id] || left.get(id);
+		const name = folderOf(db, id) ?? names[id] ?? left.get(id);
 		if (name) names[id] = name;
 	}
 	return { ...copy, names };
@@ -1127,8 +1143,12 @@ function named(db: SyncStore, copy: Copy, left: ReadonlyMap<string, string>): Co
  * goes up only after a yes.
  */
 export function holdMoved(db: SyncStore, node: NodeRow, entry: Entry, path: string): void {
-	const { id, title } = rootOf(db, node);
-	const copy: Copy = { path, from: [id], ...(title ? { names: { [id]: title } } : {}) };
+	const root = rootOf(db, node);
+	const from = folderFor(root);
+	// When the whole place was moved, its folder is already the new one.
+	const isMoved = from !== null && `${from}/`.startsWith(`${path}/`);
+	const name = isMoved ? root.title : from;
+	const copy: Copy = { path, from: [root.id], ...(name ? { names: { [root.id]: name } } : {}) };
 	db.set(COPY + identity(entry), JSON.stringify(copy));
 }
 
@@ -1137,7 +1157,15 @@ export function rememberText(db: SyncStore, node: NodeRow, at: number): void {
 	const { filePath: path, size, mtimeMs, diskHash: hash } = node;
 	if (!path || !size || !hash || hash === REWRITE) return;
 	const root = rootOf(db, node);
-	const left: LeftHere = { from: root.id, name: root.title ?? '', path, size, mtimeMs, hash, at };
+	const left: LeftHere = {
+		from: root.id,
+		name: folderFor(root) ?? '',
+		path,
+		size,
+		mtimeMs,
+		hash,
+		at
+	};
 	db.set(LEFT_HERE + node.id, JSON.stringify(left));
 }
 

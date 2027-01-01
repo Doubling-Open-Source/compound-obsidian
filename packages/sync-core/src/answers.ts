@@ -7,18 +7,30 @@ import {
 } from '@compound/client-contract';
 import type { Api } from './cloud.ts';
 import { answerCopies } from './copies.ts';
-import { hashText, type SyncFolder } from './disk.ts';
+import {
+	agreeToDelete,
+	deletingNow,
+	finishDeletes,
+	tellKept,
+	type DeletedPage,
+	type Finished
+} from './deletes.ts';
+import type { SyncFolder } from './disk.ts';
 import type { Engine } from './engine.ts';
 import {
+	folderOf,
+	folderOfAll,
 	groupFrom,
-	moveQuestionParts,
+	groupNow,
+	keptLine,
+	moveQuestion,
 	notDeletedLine,
-	refusedDeleteLine,
-	refusedMoveLine
+	refusedMoveLine,
+	type Group
 } from './lines.ts';
-import { plainLines } from './live/held.ts';
 import type { Pusher } from './push.ts';
-import { DELETING, FROM_BEFORE, type NodeRow, type SyncStore } from './store.ts';
+import { FROM_BEFORE, type NodeRow, type SyncStore } from './store.ts';
+import { Trouble } from './trouble.ts';
 
 export interface AnswerParts {
 	db: SyncStore;
@@ -32,9 +44,13 @@ export interface AnswerParts {
 	 */
 	openText?(page: string): string | null;
 	ensureSignedIn(): Promise<void>;
+	/** Saves this device's records now, on phones, where a write doesn't save them. */
+	saveRecords?(): Promise<void>;
 }
 
 export interface AnswerWords {
+	/** "Mac", "iPhone". */
+	device: string;
 	nothingWaiting(id: number): string;
 	keptHere: string;
 	leftAsItIs: string;
@@ -65,17 +81,33 @@ export async function answerNotice(
 	yes: boolean,
 	words: AnswerWords
 ): Promise<string> {
+	return (await answerQuestion(client, id, yes, words)).text;
+}
+
+/** What to say after an answer, and whether it could be carried out. */
+export interface Answered {
+	text: string;
+	isDone: boolean;
+}
+
+export async function answerQuestion(
+	client: AnswerParts,
+	id: number,
+	yes: boolean,
+	words: AnswerWords
+): Promise<Answered> {
 	const { db } = client;
+	const done = (text: string): Answered => ({ text, isDone: true });
+	const notDone = (text: string): Answered => ({ text, isDone: false });
 	const notice = db.notice(id);
-	if (!notice || !notice.open) return words.nothingWaiting(id);
+	if (!notice || !notice.open) return done(words.nothingWaiting(id));
 	const detail = notice.detail ? (JSON.parse(notice.detail) as Record<string, unknown>) : {};
 	if (!yes) {
 		if (notice.kind === 'copy-ask') answerCopies(db, notice, false);
 		db.markNotice(id, { open: 0 });
 		client.pusher.answered(notice);
-		return notice.kind === 'add-local' || notice.kind === 'copy-ask'
-			? words.keptHere
-			: words.leftAsItIs;
+		const stays = notice.kind === 'add-local' || notice.kind === 'copy-ask';
+		return done(stays ? words.keptHere : words.leftAsItIs);
 	}
 	if (notice.kind === 'move-ask' && notice.page && notice.parent) {
 		await client.ensureSignedIn();
@@ -93,20 +125,21 @@ export async function answerNotice(
 		) {
 			moved = await send(moved.value.ask.token);
 		}
-		if (moved.access === 'refused') return words.moveRefused;
-		if (moved.access !== 'allowed') return words.couldNotReach;
+		if (moved.access === 'refused') return notDone(words.moveRefused);
+		if (moved.access !== 'allowed') return notDone(words.couldNotReach);
 		if (moved.value.status === 'confirm') {
 			db.addNotice({
 				...notice,
 				detail: JSON.stringify({
 					...moved.value.ask,
+					...(typeof detail.to === 'string' ? { to: detail.to } : {}),
 					...(pages.length > 1 ? { pageIds: pages } : {})
 				}),
 				key: null,
 				at: Date.now()
 			});
 			db.markNotice(id, { open: 0 });
-			return words.accessChanged;
+			return done(words.accessChanged);
 		}
 		db.markNotice(id, { open: 0 });
 		client.pusher.answered(notice);
@@ -118,7 +151,7 @@ export async function answerNotice(
 			workspaces.add(node.workspace);
 		}
 		for (const workspace of workspaces) await client.engine.render(workspace);
-		return words.moved;
+		return done(words.moved);
 	}
 	if (notice.kind === 'add-local') {
 		db.inTransaction(() => {
@@ -132,98 +165,63 @@ export async function answerNotice(
 			for (const key of db.keys(FROM_BEFORE)) db.set(key, null);
 			db.markNotice(id, { open: 0 });
 		});
-		return words.adding;
+		return done(words.adding);
 	}
 	if (notice.kind === 'copy-ask') {
-		return answerCopies(db, notice, true) ? words.adding : words.nothingWaiting(id);
+		return done(answerCopies(db, notice, true) ? words.adding : words.nothingWaiting(id));
 	}
 	if (notice.kind === 'delete-ask') {
-		await client.ensureSignedIn();
-		const done = client.pusher.inboxDone(notice);
-		const left = await deleteThese(client, (detail.pages ?? []) as DeletedPage[]);
-		db.markNotice(id, { open: 0 });
-		client.pusher.answered(notice, done);
-		return whyLeft(db, left) ?? words.deleted;
+		agreeToDelete(client, (detail.pages ?? []) as DeletedPage[], notice);
+		const { isDeleted, text } = await deleteAgreed(client, words);
+		return { text, isDone: isDeleted };
 	}
 	if (notice.kind === 'stopped' && notice.page) {
 		db.putNode({ id: notice.page, stopped: 0 });
 		db.markNotice(id, { open: 0 });
-		return words.syncingAgain;
+		return done(words.syncingAgain);
 	}
-	return words.nothingToAnswer;
+	return done(words.nothingToAnswer);
 }
 
-/** A page to delete: its file, its folder with the pages in it, or both unless one is said to stay. */
-interface DeletedPage {
-	id: string;
-	file?: boolean;
-	dir?: boolean;
-}
-
-/** Pages that were to be deleted and are still there. */
-interface Left {
-	/** They hold edits that aren't in Compound yet. */
-	changed: NodeRow[];
-	/** Compound didn't take it. */
-	refused: NodeRow[];
-}
-
-function whyLeft(db: SyncStore, { changed, refused }: Left): string | null {
-	const group = (nodes: NodeRow[]) => ({ title: nodes[0]!.title, ...groupFrom(db, nodes) });
-	if (changed.length) return notDeletedLine(group(changed));
-	return refused.length ? refusedDeleteLine(group(refused)) : null;
-}
-
-/** Deletes pages here and in Compound. Gives the ones that are still there. */
-async function deleteThese(client: AnswerParts, pages: readonly DeletedPage[]): Promise<Left> {
-	const { db } = client;
-	const marked: string[] = [];
-	const left: Left = { changed: [], refused: [] };
-	db.inTransaction(() => {
-		const at = String(client.engine.deps.now());
-		for (const page of pages) {
-			const node = db.node(page.id);
-			if (!node) continue;
-			for (const item of [node, ...db.below(node.id)]) {
-				db.set(DELETING + item.id, at);
-				marked.push(item.id);
-			}
-		}
-	});
+/**
+ * Deletes what the person just said yes to deleting, and says how it went. What Compound can't take in
+ * a few seconds is deleted later, with no second question.
+ */
+async function deleteAgreed(
+	client: AnswerParts,
+	words: AnswerWords,
+	changedLine = (group: Group) => keptLine(group, 'changed', words.device)
+): Promise<PluginDeleted> {
+	const { db, engine } = client;
+	let kept: Finished['kept'] = [];
+	await client.saveRecords?.();
 	try {
-		await client.pusher.grouped(async () => {
-			for (const page of pages) {
-				const node = db.node(page.id);
-				if (!node) continue;
-				const dir = page.dir !== false || !node.dirPath;
-				const file = page.file !== false || !node.filePath;
-				const going = dir ? [...db.below(node.id).reverse(), node] : [node];
-				if (await changedSince(client, going)) {
-					left.changed.push(node);
-					continue;
-				}
-				let isChanged = false;
-				for (const item of going) {
-					if (item.filePath && (file || item !== node)) {
-						// Another app may have saved it while the ones before it were removed.
-						isChanged = await changedSince(client, [item]);
-						if (isChanged) break;
-						await client.disk.remove(item.filePath);
-					}
-					if (item.dirPath && dir) await client.engine.removeFolder(item.dirPath);
-				}
-				const isDeleted = !isChanged && (await client.pusher.deleteOne(node, file, dir));
-				if (isDeleted) continue;
-				client.pusher.writeAgain(going);
-				(isChanged ? left.changed : left.refused).push(node);
-			}
-		});
-	} finally {
-		db.inTransaction(() => {
-			for (const item of marked) db.set(DELETING + item, null);
-		});
+		await client.ensureSignedIn();
+		({ kept } = await finishDeletes(client));
+	} catch (error) {
+		if (!(error instanceof Trouble)) throw error;
 	}
-	return left;
+	const [first] = kept;
+	if (!first) return { isDeleted: true, text: deletingNow(db) ?? words.deleted };
+	const { why, isTold } = first;
+	const pages = kept.filter((page) => page.why === why);
+	const group = groupNow(db, pages) ?? {
+		title: first.node.title,
+		...groupFrom(
+			db,
+			pages.map(({ node }) => node)
+		)
+	};
+	// The answer has room for one reason. The panel has the others.
+	tellKept(
+		db,
+		kept.filter((page) => page.why !== why),
+		engine.deps.now()
+	);
+	return {
+		isDeleted: false,
+		text: why === 'changed' && !isTold ? changedLine(group) : keptLine(group, why, words.device)
+	};
 }
 
 /**
@@ -257,8 +255,8 @@ export async function deletePages(
 	// Nothing leaves the disk unless Compound can be reached to delete it there too.
 	const reached = await client.api.call('syncPages', { pageIds: [first.id] });
 	if (reached.access === 'unavailable') return { isDeleted: false, text: words.couldNotReach };
-	const why = whyLeft(db, await deleteThese(client, going));
-	return { isDeleted: why === null, text: why ?? words.deleted };
+	agreeToDelete(client, going);
+	return deleteAgreed(client, words, notDeletedLine);
 }
 
 /** Closes questions about pages that have moved since. Pages that haven't are still asked about. */
@@ -335,8 +333,8 @@ export async function movePages(
 		moved = await send(moved.value.ask.token);
 	}
 	if (moved.access === 'unavailable') return { isMoved: false, text: words.couldNotReach };
-	const group = { title: first.title, ...groupFrom(db, going) };
-	const place = to.title || 'Untitled';
+	const group = groupNow(db, going) ?? { title: first.title, ...groupFrom(db, going) };
+	const place = folderOf(db, to.id) ?? (to.title || 'Untitled');
 	if (moved.access === 'refused') {
 		return { isMoved: false, text: refusedMoveLine(group, place, moved.reason) };
 	}
@@ -344,7 +342,7 @@ export async function movePages(
 		const { ask } = moved.value;
 		return {
 			isMoved: false,
-			...moveQuestionParts(group, place, ask),
+			...moveQuestion(group, place, folderOfAll(db, pageIds), ask, null),
 			ask: { token: ask.token, plan: ask.plan ?? null }
 		};
 	}
@@ -352,24 +350,6 @@ export async function movePages(
 	for (const id of pageIds) db.putNode({ id, parent, shared: 0 });
 	await client.engine.render(to.workspace);
 	return { isMoved: true, text: words.moved };
-}
-
-async function changedSince(client: AnswerParts, pages: NodeRow[]): Promise<boolean> {
-	for (const page of pages) {
-		if (!page.filePath) continue;
-		const stat = await client.disk.stat(page.filePath);
-		if (!stat || stat.dir) continue;
-		const bytes = await client.disk.read(page.filePath).catch(() => null);
-		if (client.engine.leased.has(page.id)) {
-			// Open in Obsidian: what is typed goes to Compound at once, and to the file a little later.
-			const sent = client.openText?.(page.id) ?? null;
-			if (!bytes || sent === null) return true;
-			if (plainLines(new TextDecoder().decode(bytes)) !== sent) return true;
-			continue;
-		}
-		if (!bytes || page.diskHash === null || hashText(bytes) !== page.diskHash) return true;
-	}
-	return false;
 }
 
 export async function useMineNotice(

@@ -54,7 +54,7 @@ export interface SyncFolder {
 	read(rel: string): Promise<Uint8Array>;
 	readText(rel: string): Promise<string>;
 	move(from: string, to: string): Promise<boolean>;
-	remove(rel: string): Promise<boolean>;
+	remove(rel: string, isSure?: boolean): Promise<boolean>;
 	setAside(rel: string, now: number): Promise<string | null>;
 	keepCopy(name: string, text: string, now: number): Promise<string>;
 	trash(rels: string[]): Promise<string[]>;

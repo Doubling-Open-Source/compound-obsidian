@@ -180,7 +180,14 @@ export type TreeRow = Pick<
 	'id' | 'workspace' | 'kind' | 'parent' | 'shared' | 'title' | 'level' | 'filePath' | 'dirPath'
 >;
 
-export const DELETING = 'deleting:';
+/**
+ * By page, a delete the person said yes to, kept until it is done: whether its file goes, its folder,
+ * or both, and what it and each page in it was then.
+ */
+export const DELETE_YES = 'deleteYes:';
+
+/** By running program, when it last deleted something the person said yes to. Two never do so at once. */
+export const DELETES_BY = 'deletesBy:';
 
 export const REMOVED = 'removed:';
 
@@ -216,7 +223,7 @@ export interface SyncStore {
 	paths(): Pick<NodeRow, 'id' | 'kind' | 'filePath' | 'dirPath'>[];
 	tree(): TreeRow[];
 	/** Grows with every write, so nothing is worked out again when nothing changed. */
-	writes(): number;
+	writes(): number | string;
 	children(parent: string): NodeRow[];
 	putNode(row: Partial<NodeRow> & Pick<NodeRow, 'id'>): NodeRow;
 	removeNode(id: string): void;

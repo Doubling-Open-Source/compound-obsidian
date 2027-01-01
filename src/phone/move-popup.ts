@@ -1,9 +1,10 @@
 import { Modal, Setting, type App } from 'obsidian';
+import { listIn } from '../question-list.ts';
 import type { MovePopup } from './notices.ts';
 
 /**
- * Asks about a move made in Obsidian, as the website asks about a move: Cancel or Move. Closing it
- * another way is Cancel, as on the website. A move Compound put back says why, with OK.
+ * Asks about a move made in Obsidian: Don’t move or Move. Closing it another way is Don’t move. A
+ * move Compound put back says why, with OK.
  */
 export class MovePopupModal extends Modal {
 	readonly #popup: MovePopup;
@@ -28,10 +29,11 @@ export class MovePopupModal extends Modal {
 
 	override onOpen(): void {
 		const popup = this.#popup;
+		this.titleEl.classList.add('compound-popup-title');
 		this.setTitle(popup.title);
 		if (popup.kind === 'told') {
 			this.#answered = true;
-			this.contentEl.createEl('p', { text: popup.text });
+			this.contentEl.createEl('p', { cls: 'compound-popup-text', text: popup.text });
 			new Setting(this.contentEl).addButton((button) =>
 				button
 					.setButtonText('OK')
@@ -40,16 +42,23 @@ export class MovePopupModal extends Modal {
 			);
 			return;
 		}
-		const lead = this.contentEl.createEl('p');
+		const lead = this.contentEl.createEl('p', { cls: 'compound-popup-text' });
+		lead.append(`Moving ${popup.it}`);
+		if (popup.from) {
+			lead.append(' from ');
+			lead.createEl('b', { text: popup.from });
+		}
 		if (popup.place) {
-			lead.append(`Moving ${popup.it} to `);
+			lead.append(' to ');
 			lead.createEl('b', { text: popup.place });
-			lead.append(` changes who can open ${popup.it}.`);
-		} else lead.append(`Moving ${popup.it} there changes who can open ${popup.it}.`);
-		for (const line of popup.lines) this.contentEl.createEl('p', { text: line });
+		} else lead.append(' there');
+		lead.append(` changes who can open ${popup.it}.`);
+		for (const line of popup.lines)
+			this.contentEl.createEl('p', { cls: 'compound-popup-text', text: line });
+		listIn(this.contentEl, popup.list);
 		new Setting(this.contentEl)
 			.addButton((button) =>
-				button.setButtonText('Cancel').onClick(() => {
+				button.setButtonText('Don’t move').onClick(() => {
 					if (this.#say(false)) this.close();
 				})
 			)

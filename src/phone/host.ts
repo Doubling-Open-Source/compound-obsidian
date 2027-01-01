@@ -20,12 +20,19 @@ import {
 } from '@compound/sync-core/memory-store';
 import { Progress } from '@compound/sync-core/progress';
 import { Pusher } from '@compound/sync-core/push';
-import { answerNotice, deletePages, movePages, useMineNotice } from '@compound/sync-core/answers';
+import {
+	answerNotice,
+	deletePages,
+	movePages,
+	useMineNotice,
+	type AnswerParts
+} from '@compound/sync-core/answers';
+import { goOnDeleting } from '@compound/sync-core/deletes';
 import { Bridge } from '@compound/sync-core/live/bridge';
 import { InProcessLink } from '@compound/sync-core/live/in-process';
 import { REWRITE, type Scan } from '@compound/sync-core/disk';
-import { ASK_KINDS, type NodeRow, type NoticeRow } from '@compound/sync-core/store';
-import { questionCount, shownBeside } from '@compound/sync-core/lines';
+import { ASK_KINDS, DELETES_BY, type NodeRow, type NoticeRow } from '@compound/sync-core/store';
+import { panelWords, questionCount, shownBeside, toldNow } from '@compound/sync-core/lines';
 import { EditorQuiet } from './editor-quiet.ts';
 import { INTENT, intentKey, PhoneFolder, type FileIntent, type PhoneFiles } from './folder.ts';
 import { phoneBudget, recordsAsk, recordsMade } from './kept.ts';
@@ -37,6 +44,7 @@ import {
 	phoneNoticeActions,
 	phoneNoticeButtons,
 	phoneNoticeLine,
+	phoneQuestion,
 	type MovePopup,
 	phoneStoppedLine
 } from './notices.ts';
@@ -303,6 +311,8 @@ export class PhoneSync {
 			lost = made === 'again';
 			deps.log('phone_records_made', { made });
 		}
+		// Only one of these runs on a phone, so a delete under way was cut short.
+		for (const key of journal.store.keys(DELETES_BY)) journal.store.set(key, null);
 		const sync = new PhoneSync(deps, signIn, device, journal);
 		await sync.#putRight().catch(async (error: unknown) => {
 			await sync.cloud.close?.();
@@ -857,19 +867,25 @@ export class PhoneSync {
 	bridge: Bridge | null = null;
 	link: InProcessLink | null = null;
 
-	async #startBridge(): Promise<void> {
-		const { deps } = this;
-		const parts = {
+	/** What answering a question needs. */
+	get #answers(): AnswerParts {
+		return {
 			db: this.store,
 			api: this.api,
 			engine: this.engine,
 			disk: this.folder,
 			pusher: this.pusher,
-			openText: (page: string) => this.bridge?.openText(page) ?? null,
+			openText: (page) => this.bridge?.openText(page) ?? null,
 			ensureSignedIn: async () => {
 				if (!this.#signedInAt) await this.session();
-			}
+			},
+			saveRecords: () => this.save()
 		};
+	}
+
+	async #startBridge(): Promise<void> {
+		const { deps } = this;
+		const parts = this.#answers;
 		const words = phoneAnswerWords(deps.kind);
 		const bridge = new Bridge({
 			db: this.store,
@@ -949,9 +965,13 @@ export class PhoneSync {
 		const open = shownBeside(notices);
 		const line = (notice: NoticeRow): PluginNotice => {
 			const buttons = phoneNoticeButtons(notice);
+			const { kind } = this.deps;
+			const question = phoneQuestion(this.store, notice, kind);
 			return {
 				id: notice.id,
-				text: phoneNoticeLine(this.store, notice, this.deps.kind),
+				...panelWords(this.store, notice, question, () =>
+					phoneNoticeLine(this.store, notice, kind)
+				),
 				actions: phoneNoticeActions(notice),
 				...(Object.keys(buttons).length ? { buttons } : {})
 			};
@@ -964,10 +984,7 @@ export class PhoneSync {
 			...(progress ? { progress } : {}),
 			questions: questionCount(notices),
 			asks: open.filter((notice) => ASK_KINDS.includes(notice.kind)).map(line),
-			told: open
-				.filter((notice) => !ASK_KINDS.includes(notice.kind))
-				.slice(-30)
-				.map(line)
+			told: toldNow(open).map(line)
 		};
 	}
 
@@ -1056,7 +1073,7 @@ export class PhoneSync {
 			page: null,
 			parent: null,
 			name: null,
-			detail: JSON.stringify({ count: changed.length }),
+			detail: JSON.stringify({ count: changed.length, paths: changed }),
 			at: this.deps.now(),
 			key: 'changed-ask'
 		});
@@ -1145,13 +1162,15 @@ export class PhoneSync {
 		if (this.#atStart) await this.#lookAtStart();
 		if (this.#holdSending) {
 			await this.countUnsent();
+			this.#againMs = await goOnDeleting(this.#answers);
 			await this.save();
 			return false;
 		}
 		const moves = this.#moves;
 		const deletes = this.store.entries(DELETED);
 		const { waiting, againMs } = await this.pusher.push({ skipBeingWritten });
-		this.#againMs = againMs;
+		const deletesMs = await goOnDeleting(this.#answers);
+		this.#againMs = againMs === null ? deletesMs : Math.min(againMs, deletesMs ?? againMs);
 		for (const [path, move] of this.#looked.movedFrom) {
 			if (move <= moves) this.#looked.movedFrom.delete(path);
 		}

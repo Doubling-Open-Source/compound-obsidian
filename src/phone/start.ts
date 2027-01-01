@@ -165,7 +165,7 @@ export async function startPhone(host: PhoneHost, config: SyncConfig): Promise<P
 	const popups = new MovePopups(
 		app,
 		() => phone?.sync?.movePopups() ?? [],
-		// Cancel says nothing, as on the website. A Move that couldn't reach Compound is asked again.
+		// Don’t move says nothing, as Cancel on the website. A Move that couldn't reach Compound is asked again.
 		async (id, yes) => {
 			const said = await host.answer(id, yes ? 'yes' : 'no', !yes);
 			return said === null || said === phoneAnswerWords(phoneKind()).couldNotReach;

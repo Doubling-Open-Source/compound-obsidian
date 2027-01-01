@@ -37,9 +37,27 @@ export interface PluginPage {
 
 export type NoticeChoice = 'yes' | 'no' | 'use-mine' | 'download';
 
+/** One of the folders, pages and files a question is about. */
+export interface ListedItem {
+	/** Not there for a line that counts what the list leaves out. */
+	kind?: 'folder' | 'page' | 'file';
+	name: string;
+	/** What is in it, such as "145 files". */
+	has?: string;
+	/** The folder it is in, such as "In Acme/General". */
+	place?: string;
+	/** What is kept of it. */
+	kept?: string;
+}
+
 export interface PluginNotice {
 	id: number;
 	text: string;
+	/** What a yes does. Not sent by older versions, and neither are the next two. */
+	does?: 'delete' | 'move' | 'add';
+	/** The end of `text`, shown in grey. */
+	under?: string;
+	list?: ListedItem[];
 	actions: NoticeChoice[];
 	buttons?: Partial<Record<NoticeChoice, string>>;
 }

@@ -4,14 +4,60 @@ import {
 	type NoticeGroup,
 	type SyncProgress
 } from '@compound/client-contract';
-import { ASK_KINDS, type NodeRow, type NoticeRow, type SyncStore } from './store.ts';
+import type { ListedItem, PluginNotice } from '@compound/client-contract/plugin';
+import { baseName, dirName } from '@compound/text/safe-paths';
+import type { DeletedPage, NotDeleted } from './deletes.ts';
+import {
+	ASK_KINDS,
+	FROM_BEFORE,
+	type NodeRow,
+	type NoticeRow,
+	type SyncStore,
+	type TreeRow
+} from './store.ts';
 
 export function questionCount(notices: NoticeRow[]): number {
 	return notices.filter((notice) => notice.open && ASK_KINDS.includes(notice.kind)).length;
 }
 
-export interface Group extends NoticeGroup {
+export interface Counted {
+	pages: number;
+	files: number;
+	/** Folders that aren't also a page. */
+	folders?: number;
+}
+
+export type Kind = 'folder' | 'page' | 'file';
+
+/** What is kept of a page when only its text or only what is in it is deleted, in words. */
+interface Keeps {
+	isText: boolean;
+	words: string;
+}
+
+/** What is in them, and the pages and files that are in none of them. */
+export interface Contents {
+	/** What it is, when it is only one. */
+	kind?: Kind;
+	/** How many are folders with no page of their own. */
+	plainFolders?: number;
+	inside?: Counted;
+	loose?: Counted;
+	/** Some of the pages have pages in them. */
+	isInPages?: boolean;
+	/** Of some of the pages, only the text was removed. */
+	hasTextOnly?: boolean;
+	keeps?: Keeps;
+}
+
+export interface Group extends NoticeGroup, Contents {
 	title: string | null;
+}
+
+/** A file, or a folder with how much is in it, copied into Compound's folder. */
+export interface Copied extends Counted {
+	path: string;
+	dir: boolean;
 }
 
 export type MovedBack =
@@ -30,7 +76,7 @@ const detailOf = (notice: NoticeRow): Detail & Record<string, unknown> =>
 
 export function pagesOf(notice: NoticeRow): string[] {
 	const detail = detailOf(notice);
-	if (notice.kind === 'delete-ask' && Array.isArray(detail.pages)) {
+	if (Array.isArray(detail.pages)) {
 		return (detail.pages as { id: string }[]).map((page) => page.id);
 	}
 	// A page moved with both its folder and its note is one page.
@@ -38,7 +84,8 @@ export function pagesOf(notice: NoticeRow): string[] {
 	return notice.page ? [notice.page] : [];
 }
 
-export function groupFrom(store: SyncStore, nodes: NodeRow[]): NoticeGroup {
+export function groupFrom(store: SyncStore, nodes: NodeRow[]): NoticeGroup & Contents {
+	const items = itemsOf(store, nodes);
 	return {
 		items: nodes.length,
 		folders: nodes.filter((node) => node.dirPath !== null).length,
@@ -48,7 +95,8 @@ export function groupFrom(store: SyncStore, nodes: NodeRow[]): NoticeGroup {
 				(node.kind === 'teamspace' || node.kind === 'private' ? 0 : 1) +
 				(node.dirPath !== null ? store.below(node.id).length : 0),
 			0
-		)
+		),
+		...(items.length === nodes.length ? contentsOf(items) : {})
 	};
 }
 
@@ -57,19 +105,222 @@ export function groupOf(store: SyncStore, notice: NoticeRow): Group {
 	const ids = pagesOf(notice);
 	const first = ids[0] ? store.node(ids[0]) : null;
 	const title = notice.name ?? first?.title ?? null;
-	if (detail.group) return { title, ...detail.group };
+	if (detail.group) {
+		const copied = notice.kind === 'copy-ask' ? copiedIn(notice) : [];
+		return { title, ...detail.group, ...(copied.length > 0 ? contentsOf(copied) : {}) };
+	}
 	if (notice.kind === 'delete-ask' && Array.isArray(detail.pages)) {
-		const pages = detail.pages as { id: string; dir?: boolean }[];
+		const pages = detail.pages as DeletedPage[];
 		return {
 			title,
 			items: pages.length,
 			folders: pages.filter((page) => page.dir === true).length,
-			pages: Number(detail.count) || pages.length
+			pages: Number(detail.count) || pages.length,
+			...countedIn(store, pages)
 		};
 	}
 	const nodes = ids.map((id) => store.node(id)).filter((node) => node !== null);
-	if (nodes.length === ids.length && nodes.length > 0) return { title, ...groupFrom(store, nodes) };
+	if (nodes.length === ids.length && nodes.length > 0) {
+		const now = notice.kind === 'move-ask' ? countedIn(store, nodes) : null;
+		return { title, ...groupFrom(store, nodes), ...now };
+	}
 	return { title, items: Math.max(1, ids.length), folders: 0, pages: Math.max(1, ids.length) };
+}
+
+/** One page, file or folder a question is about, with what is in it. */
+interface Item {
+	name: string;
+	/** The folder it is in. */
+	place: string | null;
+	kind: Kind;
+	inside: Counted;
+	keeps?: Keeps | undefined;
+}
+
+/** The name of the file at a path. A note's name is given without ".md", as Obsidian shows it. */
+const nameAt = (path: string): string => inOneRow(baseName(path).replace(/\.md$/i, ''));
+
+const inOneRow = (name: string): string => name.replace(/\s+/g, ' ');
+
+const isEmpty = ({ pages, files, folders = 0 }: Counted): boolean => pages + files + folders === 0;
+
+/** A folder, or a page with others in it. */
+const hasInside = ({ kind, inside }: Item): boolean => kind === 'folder' || !isEmpty(inside);
+
+/** Each live page by its id, and the pages in each page. Kept until the next write to the store. */
+interface Tree {
+	writes: number | string;
+	rows: Map<string, TreeRow>;
+	under: Map<string, TreeRow[]>;
+}
+const trees = new WeakMap<SyncStore, Tree>();
+
+function treeOf(store: SyncStore): Tree {
+	const writes = store.writes();
+	const held = trees.get(store);
+	if (held?.writes === writes) return held;
+	const tree: Tree = { writes, rows: new Map(), under: new Map() };
+	for (const row of store.tree()) {
+		tree.rows.set(row.id, row);
+		if (!row.parent) continue;
+		const beside = tree.under.get(row.parent);
+		if (beside) beside.push(row);
+		else tree.under.set(row.parent, [row]);
+	}
+	trees.set(store, tree);
+	return tree;
+}
+
+/** The folder a page's own pages are in, as Finder and Obsidian show it. */
+export const folderFor = (row: Pick<TreeRow, 'dirPath' | 'filePath' | 'title'>): string | null =>
+	row.dirPath ?? row.filePath?.replace(/\.md$/i, '') ?? (row.title || null);
+
+/** The same for a page by its id, or null when it isn't there any more. */
+export function folderOf(store: SyncStore, id: string | null | undefined): string | null {
+	const node = id ? store.node(id) : null;
+	return node?.state === 'live' ? folderFor(node) : null;
+}
+
+/** The pages that are still there, each by the name of its file or folder on this device. */
+function itemsOf(store: SyncStore, pages: readonly DeletedPage[]): Item[] {
+	const { rows, under } = treeOf(store);
+	const asked = new Set(pages.map(({ id }) => id));
+	return pages.flatMap((page) => {
+		const row = rows.get(page.id);
+		if (!row) return [];
+		const parent = row.parent ? rows.get(row.parent) : undefined;
+		const dir = page.dir === false ? null : row.dirPath;
+		const file = page.file === false ? null : row.filePath;
+		const path = file ?? dir;
+		const inside = { pages: 0, files: 0, folders: 0 };
+		const isText = page.dir === false && row.dirPath !== null;
+		// The set grows as it is read, and no page is read twice.
+		const below = new Set(under.get(row.id));
+		for (const child of below) {
+			// What stays in a page whose text goes doesn't include what the question is about too.
+			if (isText && asked.has(child.id)) continue;
+			if (child.kind === 'file') inside.files++;
+			else if (child.filePath !== null || child.dirPath === null) inside.pages++;
+			else inside.folders++;
+			for (const next of under.get(child.id) ?? []) below.add(next);
+		}
+		const isInside = page.file === false && row.filePath !== null;
+		return [
+			{
+				name: path === null ? inOneRow(row.title || 'Untitled') : nameAt(path),
+				place: (parent && folderFor(parent)) ?? (path === null ? null : dirName(path) || null),
+				kind: row.kind === 'file' ? 'file' : file === null && dir !== null ? 'folder' : 'page',
+				inside: isText ? { pages: 0, files: 0 } : inside,
+				...(isText ? { keeps: keepsPage(inside) } : {}),
+				...(isInside ? { keeps: keepsText(nameAt(row.filePath!)) } : {})
+			}
+		];
+	});
+}
+
+/** When only a page's text is deleted. */
+function keepsPage(inside: Counted): Keeps {
+	const within = contents(inside);
+	return {
+		isText: true,
+		words: `The page${within && ` and the ${within} in it`} won't be deleted.`
+	};
+}
+
+/** When only what is in a page is deleted. */
+const keepsText = (name: string): Keeps => ({
+	isText: false,
+	words: `The page “${name}” won't be deleted.`
+});
+
+function contentsOf(items: readonly Item[]) {
+	const inside = { pages: 0, files: 0, folders: 0 };
+	const loose = { pages: 0, files: 0 };
+	for (const item of items) {
+		inside.pages += item.inside.pages;
+		inside.files += item.inside.files;
+		inside.folders += item.inside.folders ?? 0;
+		if (item.kind !== 'folder') loose[item.kind === 'file' ? 'files' : 'pages']++;
+	}
+	return {
+		...(items.length === 1 ? { kind: items[0]!.kind } : {}),
+		plainFolders: items.filter(({ kind }) => kind === 'folder').length,
+		inside,
+		loose,
+		isInPages: items.some((item) => item.kind === 'page' && hasInside(item)),
+		hasTextOnly: items.some(({ keeps }) => keeps?.isText)
+	};
+}
+
+/** These as one group, or null for none. */
+function groupedAs(items: readonly Item[]) {
+	const [first] = items;
+	if (!first) return null;
+	return {
+		title: first.name,
+		items: items.length,
+		folders: items.filter(hasInside).length,
+		...contentsOf(items),
+		...(items.length === 1 && first.keeps ? { keeps: first.keeps } : {})
+	};
+}
+
+/** These pages as they are now, or null when none of them are there any more. */
+const countedIn = (store: SyncStore, pages: readonly DeletedPage[]) =>
+	groupedAs(itemsOf(store, pages));
+
+function copiedIn(notice: NoticeRow): Item[] {
+	const { copied } = detailOf(notice);
+	return Array.isArray(copied)
+		? (copied as Copied[]).map(({ path, dir, pages, files, folders = 0 }) => ({
+				...itemAt(path),
+				...(dir ? { kind: 'folder' as const } : {}),
+				inside: { pages, files, folders }
+			}))
+		: [];
+}
+
+/** A file by its path in the folder. */
+const itemAt = (path: string): Item => ({
+	name: nameAt(path),
+	place: dirName(path) || null,
+	kind: /\.md$/i.test(path) ? 'page' : 'file',
+	inside: { pages: 0, files: 0 }
+});
+
+/** What was in the folder before the first sync, with what is in a folder counted there. */
+function fromBefore(store: SyncStore): Item[] {
+	const paths = (part: 'd' | 'f') => store.entries(`${FROM_BEFORE}${part}`).map(([, path]) => path);
+	const tops = new Map<string, Item & { inside: Required<Counted> }>();
+	const topOf = (path: string) => {
+		let top: Item | undefined;
+		for (let at = dirName(path); at; at = dirName(at)) top = tops.get(at) ?? top;
+		return top as (Item & { inside: Required<Counted> }) | undefined;
+	};
+	for (const path of paths('d').sort()) {
+		const top = topOf(path);
+		if (top) top.inside.folders++;
+		else {
+			const inside = { pages: 0, files: 0, folders: 0 };
+			tops.set(path, { ...itemAt(path), kind: 'folder', inside });
+		}
+	}
+	const loose: Item[] = [];
+	for (const path of paths('f')) {
+		const item = itemAt(path);
+		const top = topOf(path);
+		if (top) top.inside[item.kind === 'file' ? 'files' : 'pages']++;
+		else loose.push(item);
+	}
+	return [...tops.values(), ...loose];
+}
+
+/** These pages as they are now, as a group to name in a line, or null when none are there any more. */
+export function groupNow(store: SyncStore, pages: readonly DeletedPage[]): Group | null {
+	const counted = countedIn(store, pages);
+	return (
+		counted && { ...counted, pages: counted.items + counted.inside.pages + counted.inside.files }
+	);
 }
 
 const plural = (count: number, one: string, many: string) =>
@@ -83,8 +334,33 @@ export function progressWords(progress: SyncProgress): string {
 	return `Downloading ${done.toLocaleString('en-US')} of ${plural(total, 'file', 'files')}`;
 }
 
+const contents = ({ folders = 0, pages, files }: Counted): string =>
+	listOf([
+		...(folders > 0 ? [plural(folders, 'folder', 'folders')] : []),
+		...(pages > 0 ? [plural(pages, 'page', 'pages')] : []),
+		...(files > 0 ? [plural(files, 'file', 'files')] : [])
+	]);
+
+const inBrackets = (words: string) => (words ? ` (${words})` : '');
+
 export function namedGroup(group: Group): string {
-	return groupNamed(group, `“${group.title === '' ? 'Untitled' : (group.title ?? 'A page')}”`);
+	const named = `“${group.title === '' ? 'Untitled' : (group.title ?? 'A page')}”`;
+	const { kind, inside, loose, plainFolders = group.folders } = group;
+	if (!inside || !loose) return groupNamed(group, named);
+	const within = contents(inside);
+	if (group.items <= 1) {
+		const words = kind === 'page' && within ? `with ${within} in it` : within;
+		return `${kind ? `the ${kind} ` : ''}${named}${inBrackets(words)}`;
+	}
+	// Without these words, what is inside could be read as what the folders are.
+	const isUnclear = loose.pages + loose.files + (inside.folders ?? 0) > 0;
+	const them = plainFolders === 1 && !group.isInPages ? 'it' : 'them';
+	const counts = listOf([
+		...(loose.pages > 0 ? [plural(loose.pages, 'page', 'pages')] : []),
+		...(loose.files > 0 ? [plural(loose.files, 'file', 'files')] : []),
+		...(plainFolders > 0 ? [plural(plainFolders, 'folder', 'folders')] : [])
+	]);
+	return `${counts}${inBrackets(within && isUnclear ? `with ${within} in ${them}` : within)}`;
 }
 
 export function forms(group: Group) {
@@ -92,17 +368,20 @@ export function forms(group: Group) {
 	return {
 		it: one ? 'it' : 'them',
 		was: one ? 'was' : 'were',
-		isBack: one ? "it's" : "they're",
-		stays: one ? 'it stays' : 'they stay',
+		isNow: one ? "It's" : "They're",
+		stays: one ? 'stays' : 'stay',
 		where: one ? 'where it was' : 'where they were'
 	};
 }
+
+/** "A", "A and B", or "A, B and C". */
+const listOf = (items: readonly string[]): string =>
+	[items.slice(0, -1).join(', '), items.at(-1)].filter(Boolean).join(' and ');
 
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 export interface FolderWords {
 	yours: string;
-	the: string;
 	trash: string;
 }
 
@@ -120,19 +399,9 @@ export function whoChanges(
 		const through = place ? ` who can open “${place}”` : '';
 		parts.push(`${who(gains)}${through} ${gains === 1 ? 'gets' : 'get'} access`);
 	}
-	if (loses > 0) {
-		parts.push(
-			parts.length === 0
-				? `${who(loses)} ${loses === 1 ? 'loses' : 'lose'} access`
-				: `${loses.toLocaleString('en-US')} ${loses === 1 ? 'loses' : 'lose'} it`
-		);
-	}
+	if (loses > 0) parts.push(`${who(loses)} ${loses === 1 ? 'loses' : 'lose'} access`);
 	if (changes > 0) {
-		parts.push(
-			parts.length === 0
-				? `${who(changes)} ${changes === 1 ? 'gets' : 'get'} a different level of access`
-				: `${changes.toLocaleString('en-US')} ${changes === 1 ? 'gets' : 'get'} a different level`
-		);
+		parts.push(`${who(changes)} ${changes === 1 ? 'gets' : 'get'} a different level of access`);
 	}
 	if (links > 0) {
 		parts.push(
@@ -145,28 +414,44 @@ export function whoChanges(
 
 type AccessChange = { gains?: unknown; loses?: unknown; changes?: unknown; links?: unknown };
 
-/** The question and what goes under it, apart, as a page's name can hold any words. */
-export function moveQuestionParts(
-	group: Group,
-	place: string,
-	ask: AccessChange
-): { title: string; text: string } {
-	const who = whoChanges(ask, place);
-	return {
-		title: `Move ${namedGroup(group)} to “${place}”?`,
-		text: `This changes who can open ${forms(group).it}${who ? `: ${who}` : ''}.`
-	};
+/**
+ * A question and the text under it. They are kept apart because a page's name can have a question
+ * mark in it.
+ */
+export interface Question {
+	title: string;
+	text: string;
 }
 
+export const inOneLine = ({ title, text }: Question): string => `${title} ${text}`;
+
+/**
+ * `place` is the folder the pages go to. `device` is where they were moved, or null when they were
+ * picked in the plugin's list of pages, where nothing has moved yet.
+ */
 export function moveQuestion(
 	group: Group,
 	place: string,
 	from: string | null,
-	ask: AccessChange
-): string {
-	const { title, text } = moveQuestionParts(group, place, ask);
-	const until = from ? ` Until you answer, ${forms(group).stays} in “${from}”.` : '';
-	return `${title} ${text}${until}`;
+	ask: AccessChange,
+	device: string | null
+): Question {
+	const { it, was } = forms(group);
+	const named = namedGroup(group);
+	const who = whoChanges(ask, place);
+	const way = `${from ? ` from “${from}”` : ''}${place ? ` to “${place}”` : ''}`;
+	return {
+		title: device
+			? `${capital(named)} ${was} moved${way} on this ${device}. Move ${it} in Compound too?`
+			: `Move ${named}${way}?`,
+		text: `This changes who can open ${it}${who ? `: ${who}` : ''}.${device ? ` ${backUnlessMoved(group)}` : ''}`
+	};
+}
+
+/** Where what was moved is while the question about it is open. */
+export function backUnlessMoved(group: Group): string {
+	const { isNow, where, stays } = forms(group);
+	return `${isNow} back ${where} and ${stays} there unless you choose Move.`;
 }
 
 export function copyQuestion(
@@ -174,22 +459,284 @@ export function copyQuestion(
 	place: string,
 	from: readonly string[],
 	device: string
-): string {
-	const names = from.map((name) => `“${name}”`);
-	const listed = [names.slice(0, -1).join(', '), names.at(-1)].filter(Boolean).join(' and ');
-	const { stays } = forms(group);
-	const isOneNote = group.items === 1 && group.folders === 0;
-	const has = group.items <= 1 ? 'It has' : 'They have';
-	const what =
-		isOneNote && listed
-			? `It's from ${listed}`
-			: `${has} copies of pages${listed ? ` from ${listed}` : ''}`;
-	return `Add ${namedGroup(group)} to “${place}”? ${what}, and everyone who can open “${place}” will be able to read ${isOneNote ? 'it' : 'them'}. Until you answer, ${stays} on this ${device}.`;
+): Question {
+	const listed = from.length > 0 ? ` from ${listOf(from.map((name) => `“${name}”`))}` : '';
+	const { it, was, isNow } = forms(group);
+	const isOneNote = group.items <= 1 && group.folders === 0;
+	const has = group.items <= 1 ? 'It has' : 'They include';
+	const oneIs = listed ? `It's${listed}` : "It's a copy of another page";
+	const what = isOneNote ? oneIs : `${has} copies of pages${listed}`;
+	const opens = `everyone who can open “${place}” will be able to open ${isOneNote ? 'it' : 'them'}`;
+	return {
+		title: `${capital(namedGroup(group))} ${was} added to “${place}” on this ${device}. Add ${it} to Compound too?`,
+		text: `${what}. If you add ${it}, ${opens}. ${isNow} only on this ${device} for now.`
+	};
 }
 
-export function deleteQuestion(group: Group, folder: FolderWords): string {
-	const { it, was, isBack } = forms(group);
-	return `${capital(namedGroup(group))} ${was} removed from ${folder.yours}. Delete ${it} in Compound too? Until you answer, ${isBack} back in ${folder.the}.`;
+/** `from` is the folder all of it was in, when it was all in one. */
+export function deleteQuestion(group: Group, from: string | null, device: string): Question {
+	const { it, was, isNow, stays } = forms(group);
+	const { keeps, hasTextOnly } = group;
+	const gone = `${from ? `“${from}” on ` : ''}this ${device}`;
+	const named = `${keeps?.isText ? 'only the text of ' : ''}${namedGroup(group)}`;
+	// Trash has whole pages, so text deleted on its own isn't there.
+	const after = hasTextOnly
+		? ''
+		: `If you delete ${it}, you can restore ${it} from Trash on the Compound website for 30 days.`;
+	return {
+		title: `${capital(named)} ${was} removed from ${gone}. Delete ${it} in Compound too, for everyone?`,
+		text: [
+			`${isNow} back on this ${device} and ${stays} there unless you choose Delete.`,
+			keeps?.words ?? after
+		]
+			.filter(Boolean)
+			.join(' ')
+	};
+}
+
+/** Shown from the yes to a delete until all of it is deleted. */
+export function deletingLine(group: Group | null): string {
+	return `Compound still has to delete ${group ? namedGroup(group) : 'some pages'}.`;
+}
+
+/** Why pages the person said yes to deleting weren't deleted. */
+export function keptLine(group: Group, why: NotDeleted, device: string): string {
+	const one = group.items <= 1;
+	const named = namedGroup(group);
+	const not = one ? "it wasn't" : "they weren't";
+	switch (why) {
+		case 'stuck':
+			return `${capital(named)} couldn't be removed from this ${device}, so ${not} deleted in Compound.`;
+		case 'not-allowed':
+			return `You don't have permission to delete ${named}, so ${not} deleted.`;
+		case 'failed':
+			return `Compound couldn't delete ${named}.`;
+		default:
+			return `${capital(named)} ${one ? 'has' : 'have'} changed, so ${not} deleted.`;
+	}
+}
+
+/** Why this line says pages weren't deleted, or null when it is about something else. */
+function notDeletedOf(notice: NoticeRow): NotDeleted | null {
+	const { why, reason } = detailOf(notice);
+	if (notice.kind === 'not-deleted') return why as NotDeleted;
+	const isDelete = reason === 'changed' || reason === 'not-allowed' || reason === 'failed';
+	return notice.kind === 'put-back' && isDelete ? reason : null;
+}
+
+/** The line for pages that weren't deleted, or null when this is about something else. */
+export function keptLineOf(store: SyncStore, notice: NoticeRow, device: string): string | null {
+	const why = notDeletedOf(notice);
+	return why && keptLine(groupOf(store, notice), why, device);
+}
+
+/** How many pages and files are named on one line. The rest are counted, unless only one is left. */
+const NAMED_IN_ONE = 5;
+
+/** How many lines a list has at most. Each place that shows one can scroll. */
+const LINES = 500;
+
+/** The folder that all of these are in, or null when they are in several. */
+const oneFolder = (items: readonly { place: string | null }[]): string | null =>
+	new Set(items.map((item) => item.place)).size === 1 ? items[0]!.place : null;
+
+/** The word before each place in a list, or null when they are all in one. */
+type Placed = 'in' | 'from' | null;
+
+const byName = (a: string, b: string) => a.localeCompare(b, 'en', { numeric: true });
+
+/**
+ * A line for each folder, with what is in it, then a line for each place that has other pages and
+ * files. Each says what it is, when they aren't all the same kind. Past `most` lines, the last one
+ * counts the rest.
+ */
+function listLines(items: readonly Item[], most: number, placed: Placed): string[] {
+	const sorted = [...items].sort(
+		(a, b) => byName(a.place ?? '', b.place ?? '') || byName(a.name, b.name)
+	);
+	const where = (place: string | null) => (place && placed ? ` ${placed} “${place}”` : '');
+	const isMixed = items.some(({ kind, keeps }) => keeps || kind !== items[0]!.kind);
+	const lines: { text: string; items: Item[] }[] = [];
+	const loose = new Map<string, Item[]>();
+	for (const item of sorted) {
+		const { name, place, kind, inside, keeps } = item;
+		if (hasInside(item) || keeps) {
+			const named = `${isMixed ? `the ${kind} ` : ''}“${name}”`;
+			const within = contents(inside);
+			const words = kind === 'folder' ? within || 'empty' : within && `with ${within} in it`;
+			const what = keeps?.isText ? `only the text of ${named}` : `${named}${inBrackets(words)}`;
+			lines.push({
+				text: `${capital(what)}${where(place)}${keeps ? `. ${keeps.words}` : ''}`,
+				items: [item]
+			});
+			continue;
+		}
+		const key = `${kind} ${place ?? ''}`;
+		const beside = loose.get(key);
+		if (beside) beside.push(item);
+		else loose.set(key, [item]);
+	}
+	for (const within of loose.values()) {
+		const { kind, place } = within[0]!;
+		const names = within.map(({ name }) => `“${name}”`);
+		const left = names.length - NAMED_IN_ONE;
+		const named =
+			left > 1 ? [...names.slice(0, NAMED_IN_ONE), `${left.toLocaleString('en-US')} more`] : names;
+		const kinds = isMixed ? `The ${kind}${within.length > 1 ? 's' : ''} ` : '';
+		lines.push({ text: `${kinds}${listOf(named)}${where(place)}`, items: within });
+	}
+	const shown = lines.length <= most ? lines : lines.slice(0, most - 1);
+	return [
+		...shown.map(({ text }) => text),
+		...notListed(lines.slice(shown.length).flatMap((line) => line.items))
+	];
+}
+
+/** The same things, each on its own, for a list that shows them with icons. */
+function listItems(items: readonly Item[], most: number, placed: Placed): ListedItem[] {
+	const sorted = [...items].sort(
+		(a, b) =>
+			Number(hasInside(b)) - Number(hasInside(a)) ||
+			byName(a.place ?? '', b.place ?? '') ||
+			byName(a.name, b.name)
+	);
+	const shown = sorted.length <= most ? sorted : sorted.slice(0, most - 1);
+	return [
+		...shown.map(({ name, place, kind, inside, keeps }) => {
+			const within = contents(inside);
+			const has = kind === 'folder' ? within || 'Empty' : within && `${within} in it`;
+			return {
+				kind,
+				name,
+				...(has ? { has } : {}),
+				...(place && placed ? { place: `${capital(placed)} ${place}` } : {}),
+				...(keeps
+					? {
+							kept: `Only ${keeps.isText ? 'its text' : 'the folder'} was removed. ${keeps.words}`
+						}
+					: {})
+			};
+		}),
+		...notListed(sorted.slice(shown.length)).map((name) => ({ name }))
+	];
+}
+
+/** How a list counts what it leaves out. */
+function notListed(items: readonly Item[]): string[] {
+	const rest = groupedAs(items);
+	return rest ? [`${capital(namedGroup({ ...rest, pages: 0 }))} are not in this list.`] : [];
+}
+
+/** What a question is about, where the question itself doesn't name it. */
+function listedIn(store: SyncStore, notice: NoticeRow): { items: Item[]; placed: Placed } | null {
+	const detail = detailOf(notice);
+	switch (notice.kind) {
+		case 'delete-ask':
+		case 'move-ask':
+		case 'copy-ask': {
+			const items =
+				notice.kind === 'copy-ask' ? copiedIn(notice) : itemsOf(store, askedAbout(notice));
+			if (items.length <= 1) return null;
+			const word = notice.kind === 'move-ask' ? 'from' : 'in';
+			return { items, placed: oneFolder(items) === null ? word : null };
+		}
+		case 'put-back':
+		case 'not-deleted': {
+			if (!notDeletedOf(notice)) return null;
+			// What is kept of a page matters only before a delete.
+			const items = itemsOf(store, askedAbout(notice)).map((item) => ({
+				...item,
+				keeps: undefined
+			}));
+			return items.length > 1 ? { items, placed: 'in' } : null;
+		}
+		case 'add-local':
+			return { items: fromBefore(store), placed: 'in' };
+		case 'changed-ask': {
+			const paths = Array.isArray(detail.paths) ? (detail.paths as string[]) : [];
+			return { items: paths.map(itemAt), placed: 'in' };
+		}
+		default:
+			return null;
+	}
+}
+
+/** The names and folders of what a question is about, in lines of words. */
+export function questionList(store: SyncStore, notice: NoticeRow, most = LINES): string[] {
+	const listed = listedIn(store, notice);
+	return listed ? listLines(listed.items, most, listed.placed) : [];
+}
+
+/** The same, an item each. */
+export function questionItems(store: SyncStore, notice: NoticeRow, most = LINES): ListedItem[] {
+	const listed = listedIn(store, notice);
+	return listed ? listItems(listed.items, most, listed.placed) : [];
+}
+
+/** The folder that all of these pages are in, or null when they are in several. */
+export const folderOfAll = (store: SyncStore, ids: readonly string[]): string | null =>
+	oneFolder(
+		itemsOf(
+			store,
+			ids.map((id) => ({ id }))
+		)
+	);
+
+const askedAbout = (notice: NoticeRow): DeletedPage[] => {
+	const { pages } = detailOf(notice);
+	return Array.isArray(pages) ? (pages as DeletedPage[]) : pagesOf(notice).map((id) => ({ id }));
+};
+
+/** The folder that everything in a question is in, or null when it is in several folders. */
+export const fromFolder = (store: SyncStore, notice: NoticeRow): string | null =>
+	oneFolder(itemsOf(store, askedAbout(notice)));
+
+/** The folder that a move or a copy goes to, or an empty string when it isn't known. */
+export function placeOf(store: SyncStore, notice: NoticeRow): string {
+	const { to, place } = detailOf(notice);
+	return (
+		folderOf(store, notice.parent) ??
+		(typeof to === 'string' ? dirName(to) : null) ??
+		(typeof place === 'string' ? place : '')
+	);
+}
+
+/** The question about a move, a copy or a delete, or null for any other kind. */
+export function questionOf(store: SyncStore, notice: NoticeRow, device: string): Question | null {
+	const { kind } = notice;
+	if (kind !== 'move-ask' && kind !== 'copy-ask' && kind !== 'delete-ask') return null;
+	const detail = detailOf(notice);
+	const group = groupOf(store, notice);
+	if (kind === 'delete-ask') return deleteQuestion(group, fromFolder(store, notice), device);
+	const place = placeOf(store, notice);
+	return kind === 'move-ask'
+		? moveQuestion(group, place, fromFolder(store, notice), detail as AccessChange, device)
+		: copyQuestion(group, place, detail.from as string[], device);
+}
+
+/** What a yes does to what a question is about. */
+const DOES: Partial<Record<string, NonNullable<PluginNotice['does']>>> = {
+	'delete-ask': 'delete',
+	'move-ask': 'move',
+	'copy-ask': 'add',
+	'add-local': 'add'
+};
+
+/** A line in the panel, with what it is about. */
+export function panelWords(
+	store: SyncStore,
+	notice: NoticeRow,
+	question: Question | null,
+	line: () => string
+): Pick<PluginNotice, 'text' | 'does' | 'under' | 'list'> {
+	const list = questionItems(store, notice);
+	const does = DOES[notice.kind];
+	return {
+		text: question ? inOneLine(question) : line(),
+		...(does ? { does } : {}),
+		...(question ? { under: question.text } : {}),
+		...(list.length > 0 ? { list } : {})
+	};
 }
 
 export function movedBackLine(
@@ -231,11 +778,6 @@ export function refusedMoveLine(group: Group, place: string, reason?: string): s
 export function notDeletedLine(group: Group): string {
 	const one = group.items <= 1;
 	return `${capital(namedGroup(group))} ${one ? 'has' : 'have'} changes that aren't in Compound yet, so ${one ? "it wasn't" : "they weren't"} deleted. Try again in a moment.`;
-}
-
-/** Said when Compound doesn't take a delete. The pages are put back. */
-export function refusedDeleteLine(group: Group): string {
-	return `Compound didn't accept this, so ${namedGroup(group)} ${group.items <= 1 ? "wasn't" : "weren't"} deleted.`;
 }
 
 export function putBackLine(group: Group, kept?: string): string {
@@ -283,6 +825,13 @@ export function besideOf(store: SyncStore, notice: NoticeRow): string | null {
 export function fromOf(notice: NoticeRow): string | null {
 	const from = detailOf(notice).from;
 	return typeof from === 'string' ? from : null;
+}
+
+/** The latest things to know. What is still to be deleted is always one of them, and goes last. */
+export function toldNow(notices: readonly NoticeRow[]): NoticeRow[] {
+	const told = notices.filter((notice) => !ASK_KINDS.includes(notice.kind));
+	const isDeleting = ({ kind }: NoticeRow) => kind === 'deleting';
+	return [...told.filter((notice) => !isDeleting(notice)).slice(-30), ...told.filter(isDeleting)];
 }
 
 export function shownBeside(notices: NoticeRow[]): NoticeRow[] {

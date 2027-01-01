@@ -76,7 +76,7 @@ export class PageLists {
 	readonly #db: SyncStore;
 	readonly #send: (conn: Conn, message: ClientMessage) => void;
 	readonly #sent = new Map<Conn, Sent | null>();
-	#writes = -1;
+	#writes: number | string = -1;
 
 	constructor(db: SyncStore, send: (conn: Conn, message: ClientMessage) => void) {
 		this.#db = db;

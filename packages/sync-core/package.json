@@ -7,6 +7,7 @@
 		"./bytes": "./src/bytes.ts",
 		"./cloud": "./src/cloud.ts",
 		"./config": "./src/config.ts",
+		"./deletes": "./src/deletes.ts",
 		"./disk": "./src/disk.ts",
 		"./engine": "./src/engine.ts",
 		"./hash": "./src/hash.ts",

@@ -118,7 +118,15 @@ export const syncLimits = {
 	deleteAskOver: 20,
 	deleteAskShare: 0.1,
 	deleteAskLeast: 5,
-	deletingHoldMs: 600_000,
+	deletePartMs: 5_000,
+	deleteClaimMs: 60_000,
+	/** A page Compound couldn't delete, while it could be reached, is tried for about half an hour. */
+	deleteTries: 30,
+	deleteTryAgainMs: 60_000,
+	/** After this many in a row that Compound couldn't delete, the rest wait for the next try. */
+	deleteFailsInARow: 3,
+	/** A folder with more pages in it is deleted a page or folder at a time. */
+	deletePagesAtOnce: 1_000,
 	bounceSameText: 3,
 	bounceSavesPerMinute: 90,
 	bounceWindowMs: 60_000,

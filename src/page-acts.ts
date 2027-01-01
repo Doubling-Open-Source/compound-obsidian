@@ -67,7 +67,7 @@ export function deleteWords(
 		: '';
 	return {
 		title: one ? `Delete “${titles[0]}”?` : `Delete ${pagesCount(titles.length)}?`,
-		body: `${also}You can restore ${them} from Trash on the Compound website.`
+		body: `${also}You can restore ${them} from Trash on the Compound website for 30 days.`
 	};
 }
 

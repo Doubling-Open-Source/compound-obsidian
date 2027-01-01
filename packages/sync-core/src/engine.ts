@@ -45,6 +45,7 @@ import { layoutWorkspace, nameWorkspaces, type NameRule, type Placed } from './l
 import { waitsHere } from './create-key.ts';
 import { sameBytes, utf8Length } from './bytes.ts';
 import type { Progress } from './progress.ts';
+import { agreedPages } from './deletes.ts';
 import { joinedTeamspace, Losses, type LossWhy, type SettleReport } from './losses.ts';
 import { StopsSync, Trouble } from './trouble.ts';
 
@@ -694,8 +695,8 @@ export class Engine {
 		await this.#placeBack(workspace, id);
 	}
 
-	async removeFolder(path: string): Promise<void> {
-		if (!(await this.deps.disk.remove(path))) await this.leaveBehind(path);
+	async removeFolder(path: string, isSure = false): Promise<void> {
+		if (!(await this.deps.disk.remove(path, isSure))) await this.leaveBehind(path);
 	}
 
 	async leaveBehind(path: string): Promise<void> {
@@ -959,6 +960,8 @@ export class Engine {
 		};
 		const depths = new Map([...placed].map(([id, place]) => [id, depth(place)]));
 		const ordered = [...placed.entries()].sort(([a], [b]) => depths.get(a)! - depths.get(b)!);
+		// The Mac app's window can take a yes to a delete that the background sync then finds here.
+		for (const id of agreedPages(db)) this.holding.add(id);
 		for (const [id, place] of ordered) {
 			const node = db.node(id)!;
 			if (node.state !== 'live') continue;

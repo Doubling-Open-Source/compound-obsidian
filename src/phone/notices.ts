@@ -1,18 +1,24 @@
 import { stoppedBecause, type NoticeChoice, type PhoneKind } from '@compound/client-contract';
+import type { ListedItem } from '@compound/client-contract/plugin';
 import type { AnswerWords } from '@compound/sync-core/answers';
+import { deletingNow } from '@compound/sync-core/deletes';
 import {
-	copyQuestion,
-	deleteQuestion,
+	backUnlessMoved,
 	forms,
+	fromFolder,
 	fromOf,
+	deletingLine,
 	groupOf,
 	besideOf,
+	inOneLine,
+	keptLineOf,
 	movedBackLine,
 	movedBackOf,
-	moveQuestion,
 	namedGroup,
-	pagesOf,
+	placeOf,
 	putBackLine,
+	questionItems,
+	questionOf,
 	removedLine,
 	waitingMoveLine,
 	whoChanges,
@@ -29,22 +35,8 @@ const deviceWords: Record<PhoneKind, string> = {
 
 const phoneFolder: FolderWords = {
 	yours: 'this vault',
-	the: 'the vault',
 	trash: "Obsidian's trash"
 };
-
-/** Where a move question's pages would go, by the title of the place. */
-function placeOf(store: SyncStore, notice: NoticeRow): string {
-	const detail = notice.detail ? (JSON.parse(notice.detail) as Record<string, unknown>) : {};
-	const to = typeof detail.to === 'string' ? detail.to.split('/').at(-2) : undefined;
-	return (notice.parent ? store.node(notice.parent)?.title : undefined) ?? to ?? '';
-}
-
-/** The title of the place above a page now, or null when it has none here. */
-function placeAbove(store: SyncStore, page: string | undefined): string | null {
-	const parent = page ? store.node(page)?.parent : null;
-	return parent ? (store.node(parent)?.title ?? null) : null;
-}
 
 /**
  * A popup about a move made in Obsidian, laid out as the website's: either the question for a move
@@ -57,40 +49,38 @@ export type MovePopup =
 			/** When it was asked. Asked again, it is a new popup. */
 			at: number;
 			title: string;
-			/** "it" or "them", for "Moving it to Private changes who can open it." */
+			/** "it" or "them", for "Moving it from Notes to Private changes who can open it." */
 			it: string;
+			/** The folder all of it is in, or null when it is in several. */
+			from: string | null;
 			place: string;
 			lines: string[];
+			/** What moves, by name, when it is more than one thing. */
+			list: ListedItem[];
 	  }
 	| { kind: 'told'; id: number; at: number; title: string; text: string };
-
-const pagesWord = (count: number) =>
-	`${count.toLocaleString('en-US')} ${count === 1 ? 'page' : 'pages'}`;
 
 export function movePopup(store: SyncStore, notice: NoticeRow): MovePopup | null {
 	if (notice.kind !== 'move-ask' && notice.kind !== 'put-back') return null;
 	const group = groupOf(store, notice);
 	if (notice.kind === 'move-ask') {
 		const detail = notice.detail ? (JSON.parse(notice.detail) as Record<string, unknown>) : {};
-		const who = whoChanges(detail, placeOf(store, notice));
+		const place = placeOf(store, notice);
+		const who = whoChanges(detail, place);
 		const lines = [
-			who ? `${who.charAt(0).toUpperCase()}${who.slice(1)}.` : 'Nobody gains or loses access.'
+			who ? `${who.charAt(0).toUpperCase()}${who.slice(1)}.` : 'Nobody gains or loses access.',
+			backUnlessMoved(group)
 		];
-		const pages = Number(detail.pages) || 0;
-		if (pages > 1) {
-			const titles = Array.isArray(detail.titles) ? (detail.titles as string[]) : [];
-			lines.push(
-				`This reaches ${pagesWord(pages)}${titles.length ? `, including ${titles.join(', ')}` : ''}.`
-			);
-		}
 		return {
 			kind: 'ask',
 			id: notice.id,
 			at: notice.at,
-			title: `Move ${namedGroup(group)}`,
+			title: `Move ${namedGroup(group)}?`,
 			it: forms(group).it,
-			place: placeOf(store, notice),
-			lines
+			from: fromFolder(store, notice),
+			place,
+			lines,
+			list: questionItems(store, notice)
 		};
 	}
 	const why = movedBackOf(notice);
@@ -130,7 +120,7 @@ export function phoneNoticeButtons(notice: NoticeRow): Partial<Record<NoticeChoi
 		case 'move-ask':
 			return { yes: 'Move', no: 'Don’t move' };
 		case 'delete-ask':
-			return { yes: 'Delete', no: 'Keep in Compound' };
+			return { yes: 'Delete', no: 'Don’t delete' };
 		case 'add-local':
 		case 'copy-ask':
 			return { yes: 'Add to Compound', no: 'Keep in this vault' };
@@ -143,6 +133,9 @@ export function phoneNoticeButtons(notice: NoticeRow): Partial<Record<NoticeChoi
 	}
 }
 
+export const phoneQuestion = (store: SyncStore, notice: NoticeRow, kind: PhoneKind) =>
+	questionOf(store, notice, deviceWords[kind]);
+
 export function phoneNoticeLine(store: SyncStore, notice: NoticeRow, kind: PhoneKind): string {
 	const page = named(store, notice);
 	const device = deviceWords[kind];
@@ -151,26 +144,18 @@ export function phoneNoticeLine(store: SyncStore, notice: NoticeRow, kind: Phone
 		case 'use-mine':
 			return `${page} changed here and in Compound at once. Compound's text was kept, and yours is saved as a version.`;
 		case 'move-ask':
-			return moveQuestion(
-				groupOf(store, notice),
-				placeOf(store, notice),
-				placeAbove(store, pagesOf(notice)[0]),
-				detail
-			);
+		case 'copy-ask':
+		case 'delete-ask':
+			return inOneLine(phoneQuestion(store, notice, kind)!);
 		case 'add-local': {
 			const count = Number(detail.count);
 			const one = count === 1;
 			return `${count} ${one ? 'file' : 'files'} in this vault ${one ? "isn't" : "aren't"} in Compound. Add ${one ? 'it as a new page' : 'them as new pages'}?`;
 		}
-		case 'copy-ask':
-			return copyQuestion(
-				groupOf(store, notice),
-				String(detail.place),
-				detail.from as string[],
-				device
-			);
-		case 'delete-ask':
-			return deleteQuestion(groupOf(store, notice), phoneFolder);
+		case 'deleting':
+			return deletingNow(store) ?? deletingLine(null);
+		case 'not-deleted':
+			return keptLineOf(store, notice, device) ?? '';
 		case 'same-note-ask': {
 			const to = String(detail.to);
 			const folder = to.includes('/') ? to.slice(0, to.lastIndexOf('/')) : 'the top of the vault';
@@ -182,6 +167,8 @@ export function phoneNoticeLine(store: SyncStore, notice: NoticeRow, kind: Phone
 			return `${String(detail.count)} ${one ? 'file' : 'files'} in this vault changed while Obsidian was closed. Send ${one ? 'this change' : 'these changes'} to Compound?`;
 		}
 		case 'put-back': {
+			const kept = keptLineOf(store, notice, device);
+			if (kept) return kept;
 			const why = movedBackOf(notice);
 			const group = groupOf(store, notice);
 			if (why) return movedBackLine(group, fromOf(notice), why, phoneFolder);
@@ -222,6 +209,7 @@ export function phoneNoticeLine(store: SyncStore, notice: NoticeRow, kind: Phone
 
 export function phoneAnswerWords(kind: PhoneKind): AnswerWords {
 	return {
+		device: deviceWords[kind],
 		nothingWaiting: () => 'This is no longer waiting for an answer.',
 		keptHere: `They stay on this ${deviceWords[kind]} only.`,
 		leftAsItIs: 'Left as it is.',

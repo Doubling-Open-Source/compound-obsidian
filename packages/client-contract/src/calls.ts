@@ -119,7 +119,7 @@ export const deviceCallBudgets = {
 	saveTexts: { cost: 60, perHour: 6_000 },
 	useMine: { cost: 8, perHour: 60 },
 	syncChanges: { cost: 40, perHour: 1_200 },
-	syncDelete: { cost: 30, perHour: 600 },
+	syncDelete: { cost: 30, perHour: 3_000 },
 	syncMove: { cost: 36, perHour: 1_200 },
 	syncMoves: { cost: 48, perHour: 600 },
 	syncCopies: { cost: 10, perHour: 1_200 },

@@ -8,15 +8,17 @@ export class Trouble extends StopsSync {
 	readonly asked: boolean;
 	/** Compound can be reached, but is at a limit. */
 	readonly busy: boolean;
-	constructor(route: string, retryAfterMs?: number, busy = false) {
+	readonly reason: Unavailable['reason'] | null;
+	constructor(route: string, retryAfterMs?: number, reason: Unavailable['reason'] | null = null) {
 		super(`${route} could not be answered just now.`);
 		this.name = 'Trouble';
 		this.retryAfterMs = retryAfterMs ?? syncLimits.troubleFirstWaitMs;
 		this.asked = retryAfterMs !== undefined;
-		this.busy = busy;
+		this.busy = reason === 'busy';
+		this.reason = reason;
 	}
 
 	static of(route: string, { reason, retryAfterMs }: Unavailable): Trouble {
-		return new Trouble(route, retryAfterMs, reason === 'busy');
+		return new Trouble(route, retryAfterMs, reason);
 	}
 }
